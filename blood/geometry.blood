@@ -1,0 +1,235 @@
+/// Block-group geometry and image sizing (SPEC §7.3, §7.4).
+///
+/// The block size is always 4 KiB, so block 0 holds the superblock (at byte 1024) and
+/// `s_first_data_block` is 0.
+namespace kext2
+
+/// The block size.
+pub const BS: u64 = 4096
+/// Inodes per inode-table block.
+pub const IPB: u64 = 32
+/// Largest number of blocks (or inodes) in a group: one bitmap block's bits.
+pub const MAX_PER_GROUP: u64 = 32768
+pub const MAX_BLOCKS: u64 = 0xFFFF_FFFF
+
+@inline
+pub fn div_ceil(a: u64, b: u64) -> u64 {
+    let q = a / b
+    if q * b < a { q + 1 } else { q }
+}
+
+priv fn roundup(a: u64, k: u64) -> u64 { div_ceil(a, k) * k }
+
+@inline
+pub fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+pub fn max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv const SUPER_BASES: [u64; 3] = [3, 5, 7]
+
+/// Whether group `g` holds a superblock backup (sparse_super, R-GEO-1).
+pub fn has_super(g: u64) -> bool {
+    if g <= 1 { return true }
+    for i in 0..3 {
+        let p = SUPER_BASES[i]
+        while p < g { p *= SUPER_BASES[i] }
+        if p == g { return true }
+    }
+    false
+}
+
+/// Number of groups `h < n` with `has_super(h)`.
+pub fn count_super(n: u64) -> u64 {
+    let c = min(n, 2) // groups 0 and 1
+    for i in 0..3 {
+        let p = SUPER_BASES[i]
+        while p < n {
+            c += 1
+            p *= SUPER_BASES[i]
+        }
+    }
+    c
+}
+
+@derive(Copy, Eq, Show)
+pub struct Geometry {
+    /// Total blocks.
+    blocks: u64
+    groups: u64
+    /// Blocks per group.
+    bpg: u64
+    /// Inodes per group.
+    ipg: u64
+    /// Inode-table blocks per group.
+    itb: u64
+    /// Group-descriptor blocks.
+    gdb: u64
+    /// Data blocks over all groups.
+    capacity: u64
+}
+
+/// Result of [[geometry]].
+@derive(Copy, Eq, Show)
+pub enum Geo {
+    Valid { geo: Geometry }
+    Invalid { capacity: i64 }
+}
+
+priv fn ipg_for(blocks: u64, inodes: u64, bpg: u64) -> u64 {
+    max(roundup(div_ceil(inodes, div_ceil(blocks, bpg)), IPB), 16)
+}
+
+/// GEOMETRY(B, I) of R-GEO-2.
+pub fn geometry(blocks: u64, inodes: u64) -> Geo {
+    if blocks == 0 { return .Invalid { capacity: 0 } }
+    let gmin = max(div_ceil(inodes, MAX_PER_GROUP), 1)
+    let bpg = min(MAX_PER_GROUP, roundup(div_ceil(blocks, gmin), 8))
+    // Iterations with ipg > 8·bs only lower bpg: jump to the largest bpg of the sequence
+    // bpg, bpg−8, … with ipg ≤ 8·bs (ipg grows with bpg).
+    if bpg >= 8 && ipg_for(blocks, inodes, bpg) > MAX_PER_GROUP {
+        let lo: u64 = 0
+        let hi = (bpg - 8) / 8
+        if ipg_for(blocks, inodes, bpg - 8 * hi) <= MAX_PER_GROUP {
+            // invariant: ipg(bpg − 8·lo) > 8·bs, ipg(bpg − 8·hi) ≤ 8·bs
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2
+                if ipg_for(blocks, inodes, bpg - 8 * mid) > MAX_PER_GROUP { lo = mid } else { hi = mid }
+            }
+        }
+        bpg -= 8 * hi
+    }
+    let cap: i64 = 0
+    while bpg >= 8 {
+        let g = div_ceil(blocks, bpg)
+        let ipg = ipg_for(blocks, inodes, bpg)
+        let itb = ipg / IPB
+        let gdb = div_ceil(g * 32, BS)
+        let overhead = g * (2 + itb) + count_super(g) * (1 + gdb)
+        cap = blocks.to_i64() - overhead.to_i64()
+        if ipg <= MAX_PER_GROUP {
+            if bpg <= itb + 3 || cap <= 0 { return .Invalid { capacity: cap } }
+            let ov_plain = 2 + itb
+            let ov_super = 1 + gdb + ov_plain
+            let last = blocks - (g - 1) * bpg
+            let ov_last = if has_super(g - 1) { ov_super } else { ov_plain }
+            // every group but the last has bpg blocks; group 0 has a superblock
+            if (g == 1 || bpg > ov_super) && last > ov_last {
+                return .Valid { geo: Geometry { blocks, groups: g, bpg, ipg, itb, gdb, capacity: cap.to_u64() } }
+            }
+        }
+        bpg -= 8
+    }
+    .Invalid { capacity: cap }
+}
+
+/// Whether any geometry can hold `inodes` inodes. Group 0 must hold the superblock, a
+/// group-descriptor table for all groups, two bitmaps and its inode table in at most `8·bs` blocks;
+/// more groups mean a larger descriptor table, fewer mean larger inode tables.
+pub fn inodes_feasible(inodes: u64) -> bool {
+    if inodes > MAX_BLOCKS { return false }
+    let gmin = max(div_ceil(inodes, MAX_PER_GROUP), 1)
+    if group0_overhead(inodes, gmin) < MAX_PER_GROUP { return true }
+    // beyond bs²/4 groups the descriptor table alone fills a group
+    let g = gmin
+    while g <= BS * BS / 4 {
+        if roundup(div_ceil(inodes, g), IPB) <= MAX_PER_GROUP && group0_overhead(inodes, g) < MAX_PER_GROUP {
+            return true
+        }
+        g += 1
+    }
+    false
+}
+
+priv fn group0_overhead(inodes: u64, g: u64) -> u64 {
+    3 + div_ceil(g * 32, BS) + max(roundup(div_ceil(inodes, g), IPB), 16) / IPB
+}
+
+/// SIZE(D, F, I) of R-SIZE-3: the smallest block count whose geometry holds `d` blocks of content
+/// and `f` free blocks with `inodes` inodes.
+pub fn size_for(d: u64, f: u64, inodes: u64) -> u64 fails { Fault } {
+    if !inodes_feasible(inodes) { fail fatal("too many inodes ($inodes)") }
+    let need = d.saturating_add(f)
+    if need > MAX_BLOCKS { fail fatal("filesystem too large") }
+    let b = need + 4 + div_ceil(inodes, IPB)
+    // The search adds one block at a time while the geometry is invalid but has capacity; with
+    // hundreds of millions of inodes it would need billions of rounds. Give up then.
+    for _ in 0..1_000_000 {
+        if b > MAX_BLOCKS { fail fatal("filesystem too large") }
+        let cap: i64 = match geometry(b, inodes) {
+            .Valid { geo } => {
+                if geo.capacity >= need { return b }
+                geo.capacity.to_i64()
+            },
+            .Invalid { capacity } => capacity,
+        }
+        let deficit = need.to_i64() - cap
+        b += if deficit > 1 { deficit.to_u64() } else { 1 }
+    }
+    if b > MAX_BLOCKS { fail fatal("filesystem too large") }
+    fail fatal("no geometry found for $inodes inodes (too many inodes)")
+}
+
+/// First block of group `g`.
+pub fn Geometry.start(geo: Geometry, g: u64) -> u64 { g * geo.bpg }
+
+/// Blocks in group `g`.
+pub fn Geometry.size(geo: Geometry, g: u64) -> u64 {
+    if g + 1 < geo.groups { geo.bpg } else { geo.blocks - (geo.groups - 1) * geo.bpg }
+}
+
+/// Metadata blocks at the start of group `g`.
+pub fn Geometry.overhead(geo: Geometry, g: u64) -> u64 {
+    (if has_super(g) { 1 + geo.gdb } else { 0 }) + 2 + geo.itb
+}
+
+/// Data blocks of group `g`.
+pub fn Geometry.data_blocks(geo: Geometry, g: u64) -> u64 { geo.size(g) - geo.overhead(g) }
+
+/// Data index of the first data block of group `g` (R-GEO-4).
+pub fn Geometry.first_data_index(geo: Geometry, g: u64) -> u64 {
+    g * (geo.bpg - 2 - geo.itb) - count_super(g) * (1 + geo.gdb)
+}
+
+/// Block bitmap block of group `g`; the inode bitmap and the inode table follow it.
+pub fn Geometry.block_bitmap(geo: Geometry, g: u64) -> u64 {
+    geo.start(g) + (if has_super(g) { 1 + geo.gdb } else { 0 })
+}
+
+pub fn Geometry.inodes_count(geo: Geometry) -> u64 { geo.groups * geo.ipg }
+
+/// Maps data indices to block numbers.
+pub struct DataMap {
+    /// First data index of each group, plus the capacity at the end.
+    fdi: Vec<u64>
+    /// First data block of each group.
+    fdb: Vec<u64>
+}
+
+pub fn DataMap.new(geo: Geometry) -> DataMap {
+    let fdi = Vec.with_capacity<u64>(geo.groups + 1)
+    let fdb = Vec.with_capacity<u64>(geo.groups)
+    for g in 0..geo.groups {
+        fdi.push(geo.first_data_index(g))
+        fdb.push(geo.start(g) + geo.overhead(g))
+    }
+    fdi.push(geo.capacity)
+    DataMap { fdi: move fdi, fdb: move fdb }
+}
+
+/// Group holding data index `d` (the last one for the capacity itself).
+pub fn DataMap.group_of(m: DataMap, d: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = m.fdb.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if m.fdi[mid] <= d { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Block number of data index `d`.
+pub fn DataMap.block(m: DataMap, d: u64) -> u64 {
+    let g = m.group_of(d)
+    m.fdb[g] + (d - m.fdi[g])
+}

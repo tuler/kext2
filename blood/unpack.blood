@@ -1,0 +1,149 @@
+/// Decompression of tar archives (R-TAR-2) on a task of its own, so that it overlaps parsing and
+/// spooling. The decoded bytes go through a bounded channel.
+namespace kext2
+
+/// Decoded bytes, or the failure that ends them. The channel closes at the end of the data.
+pub enum Piece {
+    Bytes { data: Vec<u8> }
+    Failed { fault: Fault }
+}
+
+/// The reader has gone: nobody wants the rest.
+@derive(Copy)
+pub struct Stopped {}
+
+/// Compression format, detected from the first bytes.
+@derive(Copy, Eq, Show)
+pub enum Compression { None, Gzip, Bzip2, Xz, Zstd }
+
+pub fn detect(magic: [u8]) -> Compression {
+    if starts_with(magic, b"\x1F\x8B") { return .Gzip }
+    if starts_with(magic, b"BZh") { return .Bzip2 }
+    if starts_with(magic, b"\xFD7zXZ\x00") { return .Xz }
+    if starts_with(magic, b"\x28\xB5\x2F\xFD") { return .Zstd }
+    .None
+}
+
+priv fn starts_with(b: [u8], prefix: [u8]) -> bool { b.len >= prefix.len && std.bytes.eq(b[..prefix.len], prefix) }
+
+/// Compressed input: `buf[at..end]`, then whatever `fd` still has.
+pub struct Feed {
+    fd: i32
+    buf: Vec<u8>
+    at: u64
+    end: u64
+}
+
+priv const FEED_BYTES: u64 = 65536
+
+/// The input that starts with the bytes `head`, already read from `fd`.
+pub fn Feed.new(fd: i32, head: [u8]) -> Feed {
+    let buf = Vec.zeroed_u8(FEED_BYTES)
+    let _ = std.slice.copy_bytes(mut buf.slice_mut(0, head.len), head)
+    Feed { fd, buf: move buf, at: 0, end: head.len }
+}
+
+/// Replaces the used-up buffer. Returns the bytes in it, 0 at the end of the input.
+pub fn Feed.fill(mut f: Feed) -> u64 needs { std.os.Libc } fails { Fault } {
+    f.at = 0
+    f.end = 0
+    f.end = try { read_some(f.fd, mut f.buf.view_of_mut())? } catch {
+        std.os.Errno { code } => fail fatal(errno_text(code)),
+    }
+    f.end
+}
+
+/// Bytes per piece, about.
+priv const PIECE: u64 = 1_048_576
+
+/// Where a decoder puts its output.
+pub struct Outlet {
+    ch: view std.sync.Channel<Piece>
+    buf: Vec<u8>
+}
+
+/// Sends the buffered output if there is enough of it.
+@inline
+pub fn Outlet.pass(mut o: Outlet) fails { Stopped } {
+    if o.buf.len() >= PIECE { o.flush()? }
+}
+
+pub fn Outlet.flush(mut o: Outlet) fails { Stopped } {
+    if o.buf.len() == 0 { return }
+    let data = std.mem.replace(mut o.buf, Vec.with_capacity<u8>(PIECE + PIECE / 4))
+    if o.ch.send(Piece.Bytes { data: move data }) is .Err(_) { fail Stopped {} }
+}
+
+/// Decompresses all of `fd` (whose first bytes `head` are already read) into `ch`, then closes it.
+/// `threads` is for xz.
+pub fn pump(c: Compression, fd: i32, head: [u8], threads: u64, ch: std.sync.Channel<Piece>)
+    needs { std.os.Libc, std.tasks.Tasks }
+{
+    let out = Outlet { ch, buf: [] }
+    try {
+        let feed = Feed.new(fd, head)
+        match c {
+            .Gzip => gunzip(move feed, mut out)?,
+            .Zstd => unzstd(move feed, mut out)?,
+            .Xz => unxz(move feed, threads, mut out)?,
+            _ => bunzip2(move feed, mut out)?,
+        }
+        out.flush()?
+    } catch {
+        Stopped {} => {},
+        Fault { msg, usage } => { let _ = ch.send(Piece.Failed { fault: Fault { msg, usage } }) },
+    }
+    ch.close()
+}
+
+/// Decoded bytes per call of a decoder.
+priv const STEP: u64 = 262_144
+
+priv fn gunzip(move feed: Feed, mut out: Outlet) needs { std.os.Libc } fails { Fault, Stopped } {
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+    try {
+        while feed.end > 0 {
+            let (_, made) = d.push_bounded(feed.buf.view_range(0, feed.end), STEP, mut out.buf)?
+            out.pass()?
+            while made > 0 {
+                let (_, more) = d.push_bounded(b"", STEP, mut out.buf)?
+                made = more
+                out.pass()?
+            }
+            let _ = feed.fill()?
+        }
+        while !d.is_finished() {
+            let _ = d.finish_bounded(STEP, mut out.buf)?
+            out.pass()?
+        }
+    } catch {
+        Stopped {} => fail Stopped {},
+        Fault { msg, usage } => fail Fault { msg, usage },
+        e => fail fatal("gzip: $e"),
+    }
+}
+
+/// The largest window that `zstd` itself decodes without `--long`.
+priv const ZSTD_MAX_WINDOW: u64 = 134_217_728
+
+priv fn unzstd(move feed: Feed, mut out: Outlet) needs { std.os.Libc } fails { Fault, Stopped } {
+    let d = std.compress.zstd.Decoder.with_options(
+        std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, ZSTD_MAX_WINDOW),
+    )
+    try {
+        while feed.end > 0 {
+            loop {
+                let (used, made) = d.push_bounded(feed.buf.view_range(feed.at, feed.end), STEP, mut out.buf)?
+                feed.at += used
+                out.pass()?
+                if feed.at == feed.end && made == 0 { break }
+            }
+            let _ = feed.fill()?
+        }
+        let _ = d.finish_reuse(mut out.buf)?
+    } catch {
+        Stopped {} => fail Stopped {},
+        Fault { msg, usage } => fail Fault { msg, usage },
+        e => fail fatal("zstd: $e"),
+    }
+}

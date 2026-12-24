@@ -1,0 +1,164 @@
+/// Scan-phase state shared by the input layers, and host directories (`-d`, SPEC §4, §5.1).
+namespace kext2
+
+pub struct Scan {
+    tree: Tree
+    squash_uid: Option<u32>
+    squash_perms: bool
+    /// Hard-link detection across `-d` layers.
+    links: Map<FileId, u32>
+    /// The output file, if it already exists.
+    output: Option<FileId>
+}
+
+/// Applies `-U`/`-P` to the metadata of a node inserted by a `-d` or `-a` layer (R-SQ-1).
+pub fn Scan.squash(s: Scan, kind: Kind, meta: Meta) -> Meta {
+    let m = meta
+    if s.squash_uid is .Some(u) {
+        m.uid = u
+        m.gid = u
+    }
+    if s.squash_perms && !(kind is .Symlink { .. }) { m.perm = m.perm & 0xFC0 }
+    m
+}
+
+/// Host major/minor decoding (R-DIR-2).
+pub fn host_major_minor(rdev: u64) -> (u32, u32) {
+    if std.os.target() is .MacOs { return (((rdev >> 24) & 0xFF).to_u32(), (rdev & 0xFF_FFFF).to_u32()) }
+    let major = ((rdev >> 8) & 0xFFF) | ((rdev >> 32) & 0xFFFF_F000)
+    let minor = (rdev & 0xFF) | ((rdev >> 12) & 0xFFFF_FF00)
+    (major.to_u32(), minor.to_u32())
+}
+
+/// A host directory still to be read into image directory `target`.
+struct HostDir {
+    path: Vec<u8>
+    target: u32
+}
+
+/// Copies the children of host directory `src` into image directory `target`.
+pub fn add_dir(mut s: Scan, src: [u8], target: u32) needs { HostSys, std.os.Libc, std.sys.Stdio } fails { Fault } {
+    let is_dir = match stat_path(src) { .Some(st) => st.kind == S_IFDIR, .None => false }
+    if !is_dir { fail fatal("${show(src)} should be a directory") }
+    let stack: Vec<HostDir> = [HostDir { path: src.to_vec(), target }]
+    let buf = std.bytes.Bytes.new()
+    while stack.try_pop() is .Some(p) {
+        let first_new = stack.len()
+        read_dir(mut s, p, mut buf, mut stack)?
+        // the stack pops in name order
+        reverse_from(mut stack, first_new)
+    }
+}
+
+/// Names of a directory: NUL-terminated in `bytes`.
+struct Names {
+    bytes: std.bytes.Bytes
+    at: Vec<Text>
+}
+
+priv fn list_names(dir: std.os.DirFd, mut buf: std.bytes.Bytes) -> Names needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes = std.bytes.Bytes.new()
+    let at = Vec.new<Text>()
+    let cursor = std.os.DirCursor.new()
+    while cursor.next(dir, mut buf, 65536)? is .Some(d) {
+        at.push(Text { at: bytes.len(), len: d.name_len.to_u32() })
+        bytes.push_bytes(buf.view_range(d.name_off, d.name_off + d.name_len))
+        bytes.push_byte(0)
+    }
+    let b = bytes.view_of()
+    at.sort_unstable_by { x, y => std.bytes.cmp(b[x.at..x.at + x.len.to_u64()], b[y.at..y.at + y.len.to_u64()]) }
+    Names { bytes: move bytes, at: move at }
+}
+
+/// Adds the entries of one host directory, pushing its subdirectories on `stack`.
+priv fn read_dir(mut s: Scan, p: HostDir, mut buf: std.bytes.Bytes, mut stack: Vec<HostDir>)
+    needs { HostSys, std.os.Libc, std.sys.Stdio } fails { Fault }
+{
+    let dir = try { std.os.DirFd.open_dir_bytes(p.path)? } catch {
+        std.os.Errno { code } => fail io_fault(show(p.path), code),
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let names = try { list_names(dir, mut buf)? } catch {
+        std.os.Errno { code } => fail io_fault(show(p.path), code),
+    }
+    let host_dir = NONE
+    for i in 0..names.at.len() {
+        let t = names.at[i]
+        let len = t.len.to_u64()
+        let name = names.bytes.view_range(t.at, t.at + len)
+        let raw = std.sys.zero_stat()
+        let st = try {
+            dir.fstatat_in(names.bytes, t.at, len, mut raw, std.os.AT_SYMLINK_NOFOLLOW)?
+            HostStat.of(raw)
+        } catch {
+            std.os.Errno { code } => fail io_fault(show(join_path(p.path, name)), code),
+        }
+        if st.kind == S_IFREG && host_dir == NONE {
+            host_dir = s.tree.host_dirs.len().to_u32()
+            s.tree.host_dirs.push(p.path.clone())
+        }
+        let added = add_host_entry(mut s, dir, p, names.bytes.view_range(t.at, t.at + len + 1), st, host_dir)?
+        if st.kind != S_IFDIR { continue }
+        match added {
+            .New { id } | .Merged { id } => stack.push(HostDir { path: join_path(p.path, name), target: id }),
+            .Ignored => {},
+        }
+    }
+}
+
+/// Adds one entry of a host directory; `cname` is its name and a NUL.
+priv fn add_host_entry(mut s: Scan, dir: std.os.DirFd, p: HostDir, cname: [u8], st: HostStat, host_dir: u32) -> Added
+    needs { HostSys, std.os.Libc, std.sys.Stdio } fails { Fault }
+{
+    let name = cname[..cname.len - 1]
+    if st.kind == S_IFREG && s.output == .Some(st.id) {
+        warn("skipping the output image ${show(join_path(p.path, name))}")
+        return .Ignored
+    }
+    let linked = st.kind != S_IFDIR && st.nlink > 1
+    if linked {
+        if s.links.lookup(st.id) is .Some(existing) { return s.tree.add_link(p.target, name, existing) }
+    }
+    let kind: Kind = match st.kind {
+        S_IFDIR => .Dir,
+        S_IFREG => .Reg { size: st.size, data: .Host { dir: host_dir, name: s.tree.store(name) } },
+        S_IFLNK => {
+            let target: [u8; 4096] = [0u8; 4096]
+            let n = try {
+                HostSys.readlinkat(dir.raw_fd(), cname, mut target)?
+            } catch {
+                std.os.Errno { code } => fail io_fault(show(join_path(p.path, name)), code),
+            }
+            .Symlink { target: s.tree.store(target[..n.to_u64()]) }
+        },
+        S_IFCHR => {
+            let (major, minor) = host_major_minor(st.rdev)
+            .Chr { major, minor }
+        },
+        S_IFBLK => {
+            let (major, minor) = host_major_minor(st.rdev)
+            .Blk { major, minor }
+        },
+        S_IFIFO => .Fifo,
+        S_IFSOCK => .Sock,
+        _ => {
+            warn("skipping ${show(join_path(p.path, name))}: unsupported file type")
+            return .Ignored
+        },
+    }
+    let perm: u16 = if st.kind == S_IFLNK { 0x1FF } else { st.perm }
+    let meta = s.squash(kind, Meta { perm, uid: st.uid, gid: st.gid, mtime: st.mtime })
+    let added = s.tree.add_entry(p.target, name, Node { kind, meta })
+    if linked && added is .New { id } { s.links.insert(st.id, id) }
+    added
+}
+
+priv fn reverse_from(mut stack: Vec<HostDir>, from: u64) {
+    let i = from
+    let j = stack.len()
+    while i + 1 < j {
+        j -= 1
+        stack.swap(i, j)
+        i += 1
+    }
+}

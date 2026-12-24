@@ -1,0 +1,701 @@
+/// A streaming xz decoder: LZMA2 blocks, all integrity checks, concatenated streams. Blood's `xz`
+/// package decodes from memory to memory, which would hold a whole archive twice; this holds the
+/// dictionary and one chunk, or, for archives that `xz -T` cut into blocks, the few blocks that it
+/// decodes at the same time. As in that package, the filter chains of `--x86`, `--delta` and the
+/// like are refused.
+namespace kext2
+
+/// Offsets in `Lzma.probs`, the bit probabilities.
+priv const IS_MATCH: u64 = 0 // state * 16 + position state
+priv const IS_REP: u64 = 192 // state
+priv const IS_REP0: u64 = 204
+priv const IS_REP1: u64 = 216
+priv const IS_REP2: u64 = 228
+priv const IS_REP0_LONG: u64 = 240 // state * 16 + position state
+priv const DIST_SLOT: u64 = 432 // length state * 64
+priv const DIST_SPECIAL: u64 = 688 // position of the slot's first distance
+priv const DIST_ALIGN: u64 = 816
+priv const MATCH_LEN: u64 = 832
+priv const REP_LEN: u64 = 1346
+priv const LITERAL: u64 = 1860 // context * 0x300
+/// A power of two, so that masked indices need no bounds check. 1860 + 16 * 0x300 are in use.
+priv const PROBS: u64 = 16384
+priv const PROB_MASK: u64 = 16383
+
+/// Largest decoded and compressed sizes of an LZMA2 chunk.
+priv const MAX_UNPACKED: u64 = 2_097_152
+priv const MAX_PACKED: u64 = 65536
+/// More than one symbol reads past the end of a corrupt chunk.
+priv const SLACK: u64 = 64
+
+priv fn xz_corrupt() -> Fault { fatal("xz: corrupt data") }
+
+priv fn xz_mismatch() -> Fault { fatal("xz: checksum mismatch") }
+
+/// The state that LZMA2 chunks hand on.
+struct Lzma {
+    probs: [u16; 16384]
+    state: u64
+    rep0: u64
+    rep1: u64
+    rep2: u64
+    rep3: u64
+    lc: u64
+    lp: u64
+    pb: u64
+    /// The last bytes decoded: at least `dict` of them, or all since the dictionary was reset.
+    window: Vec<u8>
+    /// Where in `window` the dictionary was reset, or its start.
+    base: u64
+    dict: u64
+    need_dict: bool
+    need_props: bool
+    /// The compressed chunk.
+    src: Vec<u8>
+}
+
+priv fn Lzma.new(dict: u64) -> Lzma {
+    Lzma {
+        probs: [1024u16; 16384], state: 0, rep0: 0, rep1: 0, rep2: 0, rep3: 0, lc: 0, lp: 0, pb: 0,
+        window: [], base: 0, dict, need_dict: true, need_props: true, src: Vec.zeroed_u8(MAX_PACKED + SLACK),
+    }
+}
+
+/// The range decoder over a chunk.
+@derive(Copy)
+struct Range {
+    range: u32
+    code: u32
+    at: u64
+}
+
+@inline
+@overflow(wrap)
+priv fn bit(src: [u8], mut r: Range, mut probs: [u16; 16384], i: u64) -> u64 {
+    let p = probs[i & PROB_MASK].to_u32()
+    let bound = (r.range >> 11) * p
+    let one: u64 = 0
+    if r.code < bound {
+        r.range = bound
+        probs[i & PROB_MASK] = (p + ((2048 - p) >> 5)).to_u16()
+    } else {
+        r.range -= bound
+        r.code -= bound
+        probs[i & PROB_MASK] = (p - (p >> 5)).to_u16()
+        one = 1
+    }
+    if r.range < 0x0100_0000 {
+        r.range = r.range << 8
+        r.code = (r.code << 8) | src[r.at].to_u32()
+        r.at += 1
+    }
+    one
+}
+
+/// The same without a branch on the bit, for bits that are hard to predict.
+@inline(always)
+@overflow(wrap)
+priv fn even_bit(src: [u8], mut r: Range, mut probs: [u16; 16384], i: u64) -> u64 {
+    let p = probs[i & PROB_MASK].to_u32()
+    let bound = (r.range >> 11) * p
+    let one: u32 = if r.code >= bound { 1 } else { 0 }
+    let ones = 0 - one
+    r.range = bound + ((r.range - bound - bound) & ones)
+    r.code -= bound & ones
+    // down by p / 32, or up by (2048 - p) / 32
+    let up = (2048 - p) >> 5
+    let down = 0 - (p >> 5)
+    probs[i & PROB_MASK] = ((p + (up ^ ((up ^ down) & ones))) & 0xFFFF).to_u16()
+    if r.range < 0x0100_0000 {
+        r.range = r.range << 8
+        r.code = (r.code << 8) | src[r.at].to_u32()
+        r.at += 1
+    }
+    one.to_u64()
+}
+
+/// `n` bits, most significant first, each with a probability that depends on those before it.
+@inline
+@overflow(wrap)
+priv fn tree(src: [u8], mut r: Range, mut probs: [u16; 16384], base: u64, n: u64) -> u64 {
+    let m: u64 = 1
+    for _ in 0..n { m = (m << 1) | bit(src, mut r, mut probs, base + m) }
+    m - (1 << n)
+}
+
+/// The same, least significant bit first.
+@inline
+@overflow(wrap)
+priv fn reverse_tree(src: [u8], mut r: Range, mut probs: [u16; 16384], base: u64, n: u64) -> u64 {
+    let m: u64 = 1
+    let v: u64 = 0
+    for i in 0..n {
+        let b = bit(src, mut r, mut probs, base + m)
+        m = (m << 1) | b
+        v = v | (b << i)
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn length(src: [u8], mut r: Range, mut probs: [u16; 16384], base: u64, pos_state: u64) -> u64 {
+    if bit(src, mut r, mut probs, base) == 0 {
+        return 2 + tree(src, mut r, mut probs, base + 2 + pos_state * 8, 3)
+    }
+    if bit(src, mut r, mut probs, base + 1) == 0 {
+        return 10 + tree(src, mut r, mut probs, base + 130 + pos_state * 8, 3)
+    }
+    18 + tree(src, mut r, mut probs, base + 258, 8)
+}
+
+/// A match distance, less one.
+@overflow(wrap)
+priv fn distance(src: [u8], mut r: Range, mut probs: [u16; 16384], len: u64) -> u64 {
+    let slot = tree(src, mut r, mut probs, DIST_SLOT + min(len - 2, 3) * 64, 6)
+    if slot < 4 { return slot }
+    let low = (slot >> 1) - 1
+    let base = (2 | (slot & 1)) << low
+    if slot < 14 { return base + reverse_tree(src, mut r, mut probs, DIST_SPECIAL + base - slot, low) }
+    let direct: u64 = 0
+    for _ in 0..low - 4 {
+        r.range = r.range >> 1
+        let one = r.code >= r.range
+        if one { r.code -= r.range }
+        direct = (direct << 1) | (if one { 1 } else { 0 })
+        if r.range < 0x0100_0000 {
+            r.range = r.range << 8
+            r.code = (r.code << 8) | src[r.at].to_u32()
+            r.at += 1
+        }
+    }
+    base + (direct << 4) + reverse_tree(src, mut r, mut probs, DIST_ALIGN, 4)
+}
+
+priv fn Lzma.reset(mut z: Lzma) {
+    z.probs = [1024u16; 16384]
+    z.state = 0
+    z.rep0 = 0
+    z.rep1 = 0
+    z.rep2 = 0
+    z.rep3 = 0
+}
+
+priv fn Lzma.set_props(mut z: Lzma, b: u8) fails { Fault } {
+    let v = b.to_u64()
+    if v >= 225 { fail xz_corrupt() }
+    z.lc = v % 9
+    z.lp = v / 9 % 5
+    z.pb = v / 45
+    if z.lc + z.lp > 4 { fail xz_corrupt() }
+}
+
+/// Decodes the `packed` bytes at the front of `src` to the last `n` bytes of the window.
+@overflow(wrap)
+priv fn Lzma.chunk(mut z: Lzma, packed: u64, n: u64) fails { Fault } {
+    let src = z.src.view_of()
+    if packed < 5 || src[0] != 0 { fail xz_corrupt() }
+    let r = Range { range: 0xFFFF_FFFF, code: std.bytes.load_u32_be(src, 1), at: 5 }
+    let window_end = z.window.len()
+    // positions count from the reset, because their low bits select probabilities
+    let end = window_end - z.base
+    let pos = end - n
+    let dict = z.dict
+    let state = z.state
+    let rep0 = z.rep0
+    let lit_shift = 8 - z.lc
+    let lp_mask: u64 = (1 << z.lp) - 1
+    let pb_mask: u64 = (1 << z.pb) - 1
+    let lc = z.lc
+    let out = z.window.slice_mut(z.base, window_end)
+    while pos < end {
+        if r.at > packed { fail xz_corrupt() }
+        let pos_state = pos & pb_mask
+        if bit(src, mut r, mut z.probs, IS_MATCH + state * 16 + pos_state) == 0 {
+            let before: u64 = if pos > 0 { out[pos - 1].to_u64() } else { 0 }
+            let base = LITERAL + (((pos & lp_mask) << lc) + (before >> lit_shift)) * 0x300
+            let m: u64 = 1
+            if state >= 7 {
+                // after a match, the byte that a longer match would have copied is the context
+                let expect = out[pos - rep0 - 1].to_u64()
+                let same: u64 = 0x100
+                while m < 0x100 {
+                    expect = expect << 1
+                    let b = even_bit(src, mut r, mut z.probs, base + same + (expect & same) + m)
+                    m = (m << 1) | b
+                    same = same & (if b == 1 { expect } else { ~expect })
+                }
+            } else {
+                while m < 0x100 { m = (m << 1) | bit(src, mut r, mut z.probs, base + m) }
+            }
+            out[pos] = (m & 0xFF).to_u8()
+            pos += 1
+            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            continue
+        }
+        let len: u64 = 1
+        if bit(src, mut r, mut z.probs, IS_REP + state) == 0 {
+            len = length(src, mut r, mut z.probs, MATCH_LEN, pos_state)
+            z.rep3 = z.rep2
+            z.rep2 = z.rep1
+            z.rep1 = rep0
+            rep0 = distance(src, mut r, mut z.probs, len)
+            state = if state < 7 { 7 } else { 10 }
+        } else {
+            let long = true
+            if bit(src, mut r, mut z.probs, IS_REP0 + state) == 0 {
+                long = bit(src, mut r, mut z.probs, IS_REP0_LONG + state * 16 + pos_state) == 1
+            } else {
+                let dist = z.rep1
+                if bit(src, mut r, mut z.probs, IS_REP1 + state) == 1 {
+                    dist = z.rep2
+                    if bit(src, mut r, mut z.probs, IS_REP2 + state) == 1 {
+                        dist = z.rep3
+                        z.rep3 = z.rep2
+                    }
+                    z.rep2 = z.rep1
+                }
+                z.rep1 = rep0
+                rep0 = dist
+            }
+            if long {
+                len = length(src, mut r, mut z.probs, REP_LEN, pos_state)
+                state = if state < 7 { 8 } else { 11 }
+            } else {
+                state = if state < 7 { 9 } else { 11 }
+            }
+        }
+        if rep0 >= pos || rep0 >= dict || len > end - pos { fail xz_corrupt() }
+        let from = pos - rep0 - 1
+        if rep0 >= 7 && pos + len + 8 <= out.len {
+            // whole words; what they write past the match is overwritten later
+            let i: u64 = 0
+            while i < len {
+                std.bytes.store_u64_le_slice(mut out, pos + i, std.bytes.load_u64_le(out, from + i))
+                i += 8
+            }
+        } else {
+            for i in 0..len { out[pos + i] = out[from + i] }
+        }
+        pos += len
+    }
+    if r.at != packed || r.code != 0 { fail xz_corrupt() }
+    z.state = state
+    z.rep0 = rep0
+}
+
+/// The compressed input, with a count of the bytes taken.
+struct XzInput {
+    feed: Feed
+    taken: u64
+}
+
+priv fn XzInput.byte(mut x: XzInput) -> u8 needs { std.os.Libc } fails { Fault } {
+    if x.feed.at == x.feed.end && x.feed.fill()? == 0 { fail fatal("xz: unexpected end of file") }
+    let b = x.feed.buf[x.feed.at]
+    x.feed.at += 1
+    x.taken += 1
+    b
+}
+
+priv fn XzInput.fill(mut x: XzInput, mut to: [u8]) needs { std.os.Libc } fails { Fault } {
+    let done: u64 = 0
+    let len = to.len
+    while done < len {
+        if x.feed.at == x.feed.end && x.feed.fill()? == 0 { fail fatal("xz: unexpected end of file") }
+        let n = min(len - done, x.feed.end - x.feed.at)
+        let _ = std.slice.copy_bytes(mut to[done..done + n], x.feed.buf.view_range(x.feed.at, x.feed.at + n))
+        x.feed.at += n
+        done += n
+    }
+    x.taken += len
+}
+
+/// The next `n` bytes, after those already in `buf`.
+priv fn XzInput.append(mut x: XzInput, n: u64, mut buf: Vec<u8>) needs { std.os.Libc } fails { Fault } {
+    for _ in 0..n { buf.push(x.byte()?) }
+}
+
+/// Skips to a multiple of 4 bytes after `start`, over zeros.
+priv fn XzInput.pad(mut x: XzInput, start: u64) needs { std.os.Libc } fails { Fault } {
+    while (x.taken - start) % 4 != 0 {
+        if x.byte()? != 0 { fail xz_corrupt() }
+    }
+}
+
+/// A variable-length integer from `buf`, advancing `at`.
+priv fn xz_number(buf: [u8], mut at: u64) -> u64 fails { Fault } {
+    let v: u64 = 0
+    for i in 0..9 {
+        if at >= buf.len { fail xz_corrupt() }
+        let b = buf[at].to_u64()
+        at += 1
+        v = v | ((b & 0x7F) << (i * 7))
+        if b & 0x80 == 0 {
+            if b == 0 && i > 0 { fail xz_corrupt() }
+            return v
+        }
+    }
+    fail xz_corrupt()
+}
+
+/// The integrity check of a block. Unknown kinds are skipped, as liblzma does.
+struct XzCheck {
+    kind: u64
+    crc32: u32
+    crc64: u64
+    sha256: std.crypto.Sha256
+}
+
+priv fn XzCheck.new(kind: u64) -> XzCheck {
+    XzCheck { kind, crc32: 0, crc64: 0, sha256: std.crypto.Sha256.new() }
+}
+
+priv fn XzCheck.update(mut c: XzCheck, d: [u8]) {
+    match c.kind {
+        1 => { c.crc32 = std.hash.crc32_from(c.crc32, d) },
+        4 => { c.crc64 = xz.crc64_from(c.crc64, d) },
+        10 => c.sha256.update(d),
+        _ => {},
+    }
+}
+
+priv fn XzCheck.size(c: XzCheck) -> u64 {
+    if c.kind == 0 { 0 } else { 4 << ((c.kind - 1) / 3) }
+}
+
+priv fn XzCheck.matches(mut c: XzCheck, stored: [u8]) -> bool {
+    match c.kind {
+        1 => std.bytes.load_u32_le(stored, 0) == c.crc32,
+        4 => std.bytes.load_u64_le(stored, 0) == c.crc64,
+        10 => {
+            let digest = c.sha256.finish()
+            std.bytes.eq(stored, digest)
+        },
+        _ => true,
+    }
+}
+
+/// A block to decode in memory: its LZMA2 data, padding and check.
+struct BlockJob {
+    index: u64
+    raw: Vec<u8>
+    packed: u64
+    unpacked: u64
+    dict: u64
+    check: u64
+}
+
+struct BlockDone {
+    index: u64
+    data: Vec<u8>
+    fault: Option<Fault>
+}
+
+/// The largest block, compressed or not, that is decoded in memory. `xz -T` makes blocks of 24 MiB
+/// by default.
+priv const MAX_BLOCK: u64 = 67_108_864
+/// Decoded bytes of the blocks in progress.
+priv const MAX_AHEAD: u64 = 268_435_456
+
+/// The blocks that are being decoded, and their results until their turn comes.
+struct Blocks {
+    jobs: view std.sync.Channel<BlockJob>
+    done: view std.sync.Channel<BlockDone>
+    workers: u64
+    submitted: u64
+    emitted: u64
+    ahead: u64
+    waiting: Vec<BlockDone>
+}
+
+/// Starts on a block, after passing on finished ones to make room for it.
+priv fn Blocks.submit(mut p: Blocks, move job: BlockJob, mut out: Outlet) fails { Fault, Stopped } {
+    while p.submitted > p.emitted
+        && (p.submitted - p.emitted > p.workers || p.ahead + job.unpacked > MAX_AHEAD) {
+        p.emit(mut out)?
+    }
+    p.submitted += 1
+    p.ahead += job.unpacked
+    if p.jobs.send(move job) is .Err(_) { fail Stopped {} }
+}
+
+/// Passes on the next block in order.
+priv fn Blocks.emit(mut p: Blocks, mut out: Outlet) fails { Fault, Stopped } {
+    loop {
+        for i in 0..p.waiting.len() {
+            if p.waiting[i].index != p.emitted { continue }
+            let BlockDone { data, fault, .. } =
+                p.waiting.swap_remove(i) ?? BlockDone { index: 0, data: [], fault: .None }
+            p.emitted += 1
+            if move fault is .Some(f) { fail f }
+            p.ahead -= data.len()
+            out.flush()?
+            out.buf = move data
+            out.flush()?
+            return
+        }
+        let .Ok(d) = try p.done.recv() else { fail Stopped {} }
+        p.waiting.push(move d)
+    }
+}
+
+priv fn Blocks.finish(mut p: Blocks, mut out: Outlet) fails { Fault, Stopped } {
+    while p.emitted < p.submitted { p.emit(mut out)? }
+}
+
+priv fn decode_blocks(jobs: std.sync.Channel<BlockJob>, done: std.sync.Channel<BlockDone>) needs { std.os.Libc } {
+    loop {
+        let .Ok(job) = try jobs.recv() else { return }
+        let index = job.index
+        let data = Vec.new<u8>()
+        let fault: Option<Fault> = try { decode_block(move job, mut data)?; .None } catch { f => .Some(f) }
+        if done.send(BlockDone { index, data: move data, fault: move fault }) is .Err(_) { return }
+    }
+}
+
+priv fn decode_block(move job: BlockJob, mut data: Vec<u8>) needs { std.os.Libc } fails { Fault } {
+    let BlockJob { raw, packed, unpacked, dict, check: kind, .. } = move job
+    let len = raw.len()
+    let x = XzInput { feed: Feed { fd: -1, buf: move raw, at: 0, end: len }, taken: 0 }
+    let z = Lzma.new(dict)
+    z.window.reserve(unpacked)
+    while z.next(mut x)? > 0 {
+        if x.taken > packed || z.window.len() > unpacked { fail xz_corrupt() }
+    }
+    if x.taken != packed || z.window.len() != unpacked { fail xz_corrupt() }
+    x.pad(0)?
+    let check = XzCheck.new(kind)
+    check.update(z.window)
+    let stored = Vec.new<u8>()
+    x.append(check.size(), mut stored)?
+    if !check.matches(stored) { fail xz_mismatch() }
+    data = std.mem.replace(mut z.window, [])
+}
+
+/// Decodes all streams of `feed`, blocks with `threads` tasks where their headers allow it.
+pub fn unxz(move feed: Feed, threads: u64, mut out: Outlet)
+    needs { std.os.Libc, std.tasks.Tasks } fails { Fault, Stopped }
+{
+    let x = XzInput { feed: move feed, taken: 0 }
+    let jobs = std.sync.Channel.new<BlockJob>(threads + 1)
+    let done = std.sync.Channel.new<BlockDone>(threads + 1)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move done)
+    let failure: Option<Fault> = .None
+    let stopped = false
+    scope {
+        let decoding = fork {
+            if threads > 1 { std.tasks.parallel_for(threads) { _ => decode_blocks(jobs, done) } }
+        }
+        let p = Blocks { jobs, done, workers: threads, submitted: 0, emitted: 0, ahead: 0, waiting: [] }
+        try {
+            // what comes before a failure is passed on first
+            let later: Option<Fault> = try { xz_streams(mut x, mut p, mut out)?; .None } catch {
+                Stopped {} => fail Stopped {},
+                Fault { msg, usage } => .Some(Fault { msg, usage }),
+            }
+            p.finish(mut out)?
+            failure = move later
+        } catch {
+            Stopped {} => { stopped = true },
+            Fault { msg, usage } => { failure = .Some(Fault { msg, usage }) },
+        }
+        jobs.close()
+        done.close()
+        std.tasks.Task.join_ok(move decoding)
+    }
+    if stopped { fail Stopped {} }
+    if move failure is .Some(f) { fail f }
+}
+
+priv fn xz_streams(mut x: XzInput, mut p: Blocks, mut out: Outlet) needs { std.os.Libc } fails { Fault, Stopped } {
+    loop {
+        xz_stream(mut x, mut p, mut out)?
+        // zeros, a multiple of 4, may follow a stream
+        let zeros: u64 = 0
+        loop {
+            if x.feed.at == x.feed.end && x.feed.fill()? == 0 {
+                if zeros % 4 != 0 { fail xz_corrupt() }
+                return
+            }
+            if x.feed.buf[x.feed.at] != 0 { break }
+            x.feed.at += 1
+            zeros += 1
+        }
+        if zeros % 4 != 0 { fail xz_corrupt() }
+    }
+}
+
+priv fn xz_stream(mut x: XzInput, mut p: Blocks, mut out: Outlet) needs { std.os.Libc } fails { Fault, Stopped } {
+    let head = Vec.new<u8>()
+    x.append(12, mut head)?
+    if !std.bytes.eq(head.view_range(0, 6), b"\xFD7zXZ\x00") { fail xz_corrupt() }
+    if std.bytes.load_u32_le(head, 8) != std.hash.crc32(head.view_range(6, 8)) { fail xz_corrupt() }
+    if head[6] != 0 || head[7] > 15 { fail xz_corrupt() }
+    // per block, its size without padding and its decoded size
+    let sizes = Vec.new<u64>()
+    let index_at: u64 = 0
+    loop {
+        index_at = x.taken
+        let b = x.byte()?
+        if b == 0 { break }
+        xz_block(mut x, b, head[7].to_u64(), mut sizes, mut p, mut out)?
+    }
+
+    // the index repeats the sizes
+    let index = Vec.new<u8>()
+    index.push(0)
+    let count = x.number(mut index)?
+    if count != sizes.len() / 2 { fail xz_corrupt() }
+    for i in 0..sizes.len() {
+        if x.number(mut index)? != sizes[i] { fail xz_corrupt() }
+    }
+    while index.len() % 4 != 0 {
+        index.push(x.byte()?)
+        if index[index.len() - 1] != 0 { fail xz_corrupt() }
+    }
+    let tail = Vec.new<u8>()
+    x.append(16, mut tail)?
+    let index_size = x.taken - 12 - index_at
+    if std.bytes.load_u32_le(tail, 0) != std.hash.crc32(index)
+        || std.bytes.load_u32_le(tail, 4) != std.hash.crc32(tail.view_range(8, 14))
+        || (std.bytes.load_u32_le(tail, 8).to_u64() + 1) * 4 != index_size
+        || tail[12] != head[6]
+        || tail[13] != head[7]
+        || tail[14] != 'Y'
+        || tail[15] != 'Z' {
+        fail xz_corrupt()
+    }
+}
+
+/// Reads a variable-length integer and appends its bytes to `raw`.
+priv fn XzInput.number(mut x: XzInput, mut raw: Vec<u8>) -> u64 needs { std.os.Libc } fails { Fault } {
+    let at = raw.len()
+    loop {
+        let b = x.byte()?
+        raw.push(b)
+        if b & 0x80 == 0 || raw.len() - at == 9 { break }
+    }
+    xz_number(raw, mut at)?
+}
+
+/// Decodes the block whose header starts with the byte `first`, just read, and notes its sizes.
+priv fn xz_block(mut x: XzInput, first: u8, kind: u64, mut sizes: Vec<u64>, mut p: Blocks, mut out: Outlet)
+    needs { std.os.Libc } fails { Fault, Stopped } {
+    let head = Vec.new<u8>()
+    head.push(first)
+    let head_len = (first.to_u64() + 1) * 4
+    x.append(head_len - 1, mut head)?
+    let fields = head.view_range(0, head_len - 4)
+    if std.bytes.load_u32_le(head, head_len - 4) != std.hash.crc32(fields) { fail xz_corrupt() }
+    let flags = head[1]
+    if flags & 0x3C != 0 { fail xz_corrupt() }
+    let at: u64 = 2
+    let packed: Option<u64> = if flags & 0x40 != 0 { .Some(xz_number(fields, mut at)?) } else { .None }
+    let unpacked: Option<u64> = if flags & 0x80 != 0 { .Some(xz_number(fields, mut at)?) } else { .None }
+    if flags & 3 != 0 || xz_number(fields, mut at)? != 0x21 {
+        fail fatal("xz: filters other than LZMA2 are not supported")
+    }
+    if xz_number(fields, mut at)? != 1 || at >= fields.len || fields[at] > 40 { fail xz_corrupt() }
+    let dict = try { xz.lzma2_dict_size(fields[at])? } catch { _ => fail xz_corrupt() }
+    for i in at + 1..fields.len {
+        if fields[i] != 0 { fail xz_corrupt() }
+    }
+
+    let check = XzCheck.new(kind)
+    if p.workers > 1 && packed is .Some(np) && unpacked is .Some(nu) && np <= MAX_BLOCK && nu <= MAX_BLOCK {
+        let raw = Vec.zeroed_u8(div_ceil(np, 4) * 4 + check.size())
+        x.fill(mut raw.view_of_mut())?
+        sizes.push(head_len + np + check.size())
+        sizes.push(nu)
+        p.submit(BlockJob { index: p.submitted, raw: move raw, packed: np, unpacked: nu, dict, check: kind }, mut out)?
+        return
+    }
+    p.finish(mut out)?
+    let data_at = x.taken
+    let made = lzma2(mut x, dict, mut check, mut out)?
+    let used = x.taken - data_at
+    if packed is .Some(n) && n != used { fail xz_corrupt() }
+    if unpacked is .Some(n) && n != made { fail xz_corrupt() }
+    x.pad(data_at)?
+    let stored = Vec.new<u8>()
+    x.append(check.size(), mut stored)?
+    sizes.push(head_len + used + check.size())
+    sizes.push(made)
+    if !check.matches(stored) { fail xz_mismatch() }
+}
+
+/// Decodes LZMA2 chunks up to their end marker. Returns the number of bytes.
+priv fn lzma2(mut x: XzInput, dict: u64, mut check: XzCheck, mut out: Outlet) -> u64
+    needs { std.os.Libc } fails { Fault, Stopped } {
+    let z = Lzma.new(dict)
+    // The window slides once it holds this much, which copies at most twice the bytes decoded.
+    let full = dict + max(dict / 2, MAX_UNPACKED)
+    let total: u64 = 0
+    loop {
+        if z.window.len() >= full { z.slide() }
+        let n = z.next(mut x)?
+        if n == 0 { return total }
+        total += n
+        let made = z.window.view_range(z.window.len() - n, z.window.len())
+        check.update(made)
+        out.buf.push_bytes(made)
+        out.pass()?
+    }
+}
+
+/// Drops what lies before the dictionary from the window.
+priv fn Lzma.slide(mut z: Lzma) {
+    let len = z.window.len()
+    // by a multiple of 16 after the reset, because the position's low bits select probabilities
+    let drop = z.base + (len - z.base).saturating_sub(z.dict) / 16 * 16
+    std.slice.copy_within(mut z.window, 0, drop, len - drop)
+    z.window.truncate(len - drop)
+    z.base = 0
+}
+
+/// Decodes the next LZMA2 chunk to the end of the window. Returns its size, 0 at the end marker.
+priv fn Lzma.next(mut z: Lzma, mut x: XzInput) -> u64 needs { std.os.Libc } fails { Fault } {
+    let control = x.byte()?.to_u64()
+    if control == 0 { return 0 }
+    let at = z.window.len()
+    if control == 1 || control >= 0xE0 {
+        z.base = at
+        z.need_dict = false
+        z.need_props = true
+    }
+    if z.need_dict { fail xz_corrupt() }
+    let n = x.size16()?
+    if control < 0x80 {
+        if control > 2 { fail xz_corrupt() }
+        grow(mut z.window, n)
+        x.fill(mut z.window.slice_mut(at, at + n))?
+        return n
+    }
+    n += (control & 0x1F) << 16
+    let packed = x.size16()?
+    let reset = (control >> 5) & 3
+    if reset >= 2 {
+        z.set_props(x.byte()?)?
+        z.need_props = false
+    } else if z.need_props {
+        fail xz_corrupt()
+    }
+    if reset >= 1 { z.reset() }
+    x.fill(mut z.src.slice_mut(0, packed))?
+    grow(mut z.window, n)
+    z.chunk(packed, n)?
+    n
+}
+
+/// A size of a chunk header.
+priv fn XzInput.size16(mut x: XzInput) -> u64 needs { std.os.Libc } fails { Fault } {
+    let hi = x.byte()?.to_u64()
+    let lo = x.byte()?.to_u64()
+    ((hi << 8) | lo) + 1
+}
+
+/// Appends `n` zeros.
+priv fn grow(mut v: Vec<u8>, n: u64) {
+    let _ = v.write_spare_u8(n, |mut w: std.bytes.SpareWriter| -> () { w.fill(0, n) })
+}

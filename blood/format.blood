@@ -1,0 +1,159 @@
+/// On-disk structures (SPEC §8.1–§8.4, §8.7–§8.9): superblock, group descriptors, inodes and
+/// directory entries, little-endian.
+namespace kext2
+
+pub const EXT2_MAGIC: u16 = 0xEF53
+pub const INODE_SIZE: u64 = 128
+pub const FIRST_INO: u32 = 11
+
+pub const FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002
+pub const FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001
+pub const FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002
+
+/// `s_log_block_size` for 4 KiB blocks.
+priv const LOG_BLOCK_SIZE: u32 = 2
+
+@inline
+pub fn put16(mut b: [u8], at: u64, v: u16) {
+    b[at] = v.to_u8()
+    b[at + 1] = (v >> 8).to_u8()
+}
+
+@inline
+pub fn put32(mut b: [u8], at: u64, v: u32) {
+    b[at] = v.to_u8()
+    b[at + 1] = (v >> 8).to_u8()
+    b[at + 2] = (v >> 16).to_u8()
+    b[at + 3] = (v >> 24).to_u8()
+}
+
+/// Superblock field values (R-FMT-3).
+@derive(Copy)
+pub struct Super {
+    inodes_count: u32 = 0
+    blocks_count: u32 = 0
+    free_blocks_count: u32 = 0
+    free_inodes_count: u32 = 0
+    blocks_per_group: u32 = 0
+    inodes_per_group: u32 = 0
+    wtime: u32 = 0
+    feature_ro_compat: u32 = 0
+    volume_name: [u8; 16] = [0u8; 16]
+}
+
+/// Writes the 1024-byte superblock of group `group_nr` into the zeroed `b`.
+pub fn Super.write(s: Super, group_nr: u16, mut b: [u8]) {
+    put32(mut b, 0x00, s.inodes_count)
+    put32(mut b, 0x04, s.blocks_count)
+    // 0x08 s_r_blocks_count: no reserved blocks
+    put32(mut b, 0x0C, s.free_blocks_count)
+    put32(mut b, 0x10, s.free_inodes_count)
+    // 0x14 s_first_data_block: 0 with 4 KiB blocks
+    put32(mut b, 0x18, LOG_BLOCK_SIZE)
+    put32(mut b, 0x1C, LOG_BLOCK_SIZE)
+    put32(mut b, 0x20, s.blocks_per_group)
+    put32(mut b, 0x24, s.blocks_per_group)
+    put32(mut b, 0x28, s.inodes_per_group)
+    // 0x2C s_mtime: never mounted
+    put32(mut b, 0x30, s.wtime)
+    // 0x34 s_mnt_count
+    put16(mut b, 0x36, 0xFFFF) // s_max_mnt_count = -1
+    put16(mut b, 0x38, EXT2_MAGIC)
+    put16(mut b, 0x3A, 1) // EXT2_VALID_FS
+    put16(mut b, 0x3C, 1) // EXT2_ERRORS_CONTINUE
+    put32(mut b, 0x40, s.wtime) // s_lastcheck
+    // 0x44 s_checkinterval, 0x48 s_creator_os = Linux
+    put32(mut b, 0x4C, 1) // EXT2_DYNAMIC_REV
+    put32(mut b, 0x54, FIRST_INO)
+    put16(mut b, 0x58, INODE_SIZE.to_u16())
+    put16(mut b, 0x5A, group_nr)
+    put32(mut b, 0x60, FEATURE_INCOMPAT_FILETYPE)
+    put32(mut b, 0x64, s.feature_ro_compat)
+    // s_uuid (0x68..0x78) stays zero: images are reproducible
+    for i in 0..16 { b[0x78 + i] = s.volume_name[i] }
+}
+
+/// Group descriptor values (R-FMT-6).
+@derive(Copy)
+pub struct GroupDesc {
+    block_bitmap: u32
+    inode_bitmap: u32
+    inode_table: u32
+    free_blocks: u16
+    free_inodes: u16
+    used_dirs: u16
+}
+
+pub fn GroupDesc.write(d: GroupDesc, mut b: [u8]) {
+    put32(mut b, 0, d.block_bitmap)
+    put32(mut b, 4, d.inode_bitmap)
+    put32(mut b, 8, d.inode_table)
+    put16(mut b, 12, d.free_blocks)
+    put16(mut b, 14, d.free_inodes)
+    put16(mut b, 16, d.used_dirs)
+}
+
+/// Inode field values (R-FMT-10), except `i_block`, which its caller writes at byte 40.
+@derive(Copy)
+pub struct Inode {
+    mode: u16 = 0
+    uid: u32 = 0
+    gid: u32 = 0
+    size: u64 = 0
+    time: u32 = 0
+    links: u16 = 0
+    blocks512: u32 = 0
+    /// Regular file: the high word of the size is in `i_size_high`.
+    regular: bool = false
+}
+
+/// Writes the inode into the zeroed 128 bytes `b`.
+pub fn Inode.write(i: Inode, mut b: [u8]) {
+    put16(mut b, 0, i.mode)
+    put16(mut b, 2, i.uid.to_u16())
+    put32(mut b, 4, i.size.to_u32())
+    put32(mut b, 8, i.time)
+    put32(mut b, 12, i.time)
+    put32(mut b, 16, i.time)
+    put16(mut b, 24, i.gid.to_u16())
+    put16(mut b, 26, i.links)
+    put32(mut b, 28, i.blocks512)
+    if i.regular { put32(mut b, 108, (i.size >> 32).to_u32()) }
+    put16(mut b, 120, (i.uid >> 16).to_u16())
+    put16(mut b, 122, (i.gid >> 16).to_u16())
+}
+
+/// Device number encoding in `i_block[0..2]` (R-FMT-18).
+pub fn encode_dev(major: u32, minor: u32) -> (u32, u32) {
+    if major < 256 && minor < 256 { return (major * 256 + minor, 0) }
+    (0, (minor & 0xFF) | (major << 8) | ((minor & 0xFFFF_FF00) << 12))
+}
+
+/// `EXT2_DIR_REC_LEN` of a name of `name_len` bytes.
+@inline
+pub fn rec_len(name_len: u64) -> u64 { (8 + name_len + 3) & 0xFFFF_FFFF_FFFF_FFFC }
+
+/// Writes directory entries into one block, in order. The last entry's `rec_len` extends to the
+/// end of the block.
+@derive(Copy)
+pub struct DirWriter {
+    pos: u64 = 0
+    last: u64 = 0
+}
+
+pub fn DirWriter.push(mut w: DirWriter, mut out: [u8], ino: u32, name: [u8], file_type: u8) {
+    let r = rec_len(name.len)
+    let at = w.pos
+    put32(mut out, at, ino)
+    put16(mut out, at + 4, r.to_u16())
+    out[at + 6] = name.len.to_u8()
+    out[at + 7] = file_type
+    let _ = std.slice.copy_bytes(mut out[at + 8..at + 8 + name.len], name)
+    w.last = at
+    w.pos = at + r
+}
+
+/// Ends the block. Without entries it is an empty block (inode 0 over the whole block).
+pub fn DirWriter.finish(w: DirWriter, mut out: [u8]) {
+    put16(mut out, w.last + 4, (out.len - w.last).to_u16())
+}

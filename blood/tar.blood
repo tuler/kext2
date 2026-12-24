@@ -1,0 +1,778 @@
+/// Tar archives (`-a`, SPEC §5.2): v7, ustar, GNU (long names, old sparse), pax (extended and global
+/// headers, sparse 0.0/0.1/1.0), plain or compressed.
+namespace kext2
+
+// ---------------------------------------------------------------- numbers
+
+/// A number of a header field, saturated to 64 bits.
+@derive(Copy, Eq, Show)
+pub struct Num {
+    negative: bool
+    abs: u64
+}
+
+/// The number clamped to `i64`.
+pub fn Num.to_signed(n: Num) -> i64 {
+    if n.negative {
+        if n.abs > std.i64.MAX.to_u64() { std.i64.MIN } else { 0 - n.abs.to_i64() }
+    } else {
+        min(n.abs, std.i64.MAX.to_u64()).to_i64()
+    }
+}
+
+/// Parses a numeric header field: octal ASCII surrounded by spaces and NULs, or GNU base-256
+/// (R-TAR-4).
+pub fn parse_numeric(f: [u8]) -> Option<Num> {
+    if f.len > 0 && f[0] & 0x80 != 0 {
+        // big-endian two's complement over the remaining bits; a first byte 0xFF means negative
+        let negative = f[0] == 0xFF
+        let abs: u64 = 0
+        for i in 0..f.len {
+            let b = if negative { ~f[i] } else if i == 0 { f[i] & 0x7F } else { f[i] }
+            abs = if abs >> 56 != 0 { std.u64.MAX } else { (abs << 8) | b.to_u64() }
+        }
+        return .Some(Num { negative, abs: if negative { abs.saturating_add(1) } else { abs } })
+    }
+    let i = skip_blank(f, 0)
+    let v: u64 = 0
+    while i < f.len && f[i] >= '0' && f[i] <= '7' {
+        v = v.saturating_mul(8).saturating_add((f[i] - '0').to_u64())
+        i += 1
+    }
+    if skip_blank(f, i) != f.len { return .None }
+    .Some(Num { negative: false, abs: v })
+}
+
+priv fn skip_blank(f: [u8], from: u64) -> u64 {
+    let i = from
+    while i < f.len && (f[i] == ' ' || f[i] == 0) { i += 1 }
+    i
+}
+
+/// A string of decimal digits, saturated to 64 bits; `.None` if it is empty or has other characters.
+priv fn parse_saturated(b: [u8]) -> Option<u64> {
+    if b.len == 0 { return .None }
+    let v: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        v = v.saturating_mul(10).saturating_add((c - '0').to_u64())
+    }
+    .Some(v)
+}
+
+/// Parses a pax time value (which may be negative, fractional or both), rounded down.
+pub fn parse_pax_time(v: [u8]) -> Option<i64> {
+    let negative = v.len > 0 && v[0] == '-'
+    let rest = if v.len > 0 && (v[0] == '-' || v[0] == '+') { v[1..] } else { v }
+    let dot = std.bytes.find_byte(rest, 0, rest.len, '.')
+    let frac = rest[min(dot + 1, rest.len)..]
+    let whole: u64 = 0
+    if dot > 0 || frac.len == 0 {
+        let .Some(n) = parse_saturated(rest[..dot]) else { return .None }
+        whole = min(n, std.i64.MAX.to_u64())
+    }
+    let has_frac = false
+    for c in frac {
+        if c < '0' || c > '9' { return .None }
+        if c != '0' { has_frac = true }
+    }
+    let secs = whole.to_i64()
+    if !negative { return .Some(secs) }
+    .Some(if has_frac { 0 - secs - 1 } else { 0 - secs })
+}
+
+priv fn cstr(f: [u8]) -> [u8] { f[..std.bytes.find_byte(f, 0, f.len, 0)] }
+
+// ---------------------------------------------------------------- input
+
+@derive(Copy, Eq)
+enum Origin {
+    /// An uncompressed archive file, read with `pread`: file data can stay where it is.
+    File { len: u64 }
+    /// Uncompressed standard input.
+    Pipe
+    /// Decoded by [[pump]].
+    Pieces
+}
+
+/// The bytes of the archive: `buf[at..end]`, then the rest of the origin.
+struct TarInput {
+    origin: Origin
+    fd: i32
+    ch: view std.sync.Channel<Piece>
+    buf: Vec<u8>
+    at: u64
+    end: u64
+    /// Position in the archive of `buf[at]`.
+    pos: u64
+}
+
+priv fn truncated() -> Fault { fatal("unexpected end of tar archive") }
+
+/// Refills the used-up buffer. Returns the bytes in it, 0 at the end of the archive.
+priv fn TarInput.fill(mut r: TarInput) -> u64 needs { std.os.Libc } fails { Fault } {
+    if r.at < r.end { return r.end - r.at }
+    r.at = 0
+    r.end = 0
+    if r.origin is .Pieces {
+        match move try r.ch.recv() {
+            .Ok(piece) => match move piece {
+                .Bytes { data } => {
+                    r.end = data.len()
+                    r.buf = move data
+                },
+                .Failed { fault } => fail fatal("tar: ${fault.msg}"),
+            },
+            .Err(_) => {},
+        }
+        return r.end
+    }
+    r.end = try {
+        if r.origin is .Pipe {
+            read_some(r.fd, mut r.buf.view_of_mut())?
+        } else {
+            read_at(r.fd, mut r.buf.view_of_mut(), r.pos)?
+        }
+    } catch { std.os.Errno { code } => fail io_fault("tar", code) }
+    r.end
+}
+
+priv fn TarInput.advance(mut r: TarInput, n: u64) {
+    r.at += n
+    r.pos += n
+}
+
+/// Reads up to `out.len` bytes, fewer only at the end of the archive.
+priv fn TarInput.read(mut r: TarInput, mut out: [u8]) -> u64 needs { std.os.Libc } fails { Fault } {
+    let got: u64 = 0
+    let len = out.len
+    while got < len {
+        let n = min(r.fill()?, len - got)
+        if n == 0 { break }
+        let _ = std.slice.copy_bytes(mut out[got..got + n], r.buf.view_range(r.at, r.at + n))
+        r.advance(n)
+        got += n
+    }
+    got
+}
+
+priv fn TarInput.read_exact(mut r: TarInput, mut out: [u8]) needs { std.os.Libc } fails { Fault } {
+    let len = out.len
+    if r.read(mut out)? != len { fail truncated() }
+}
+
+priv fn TarInput.skip(mut r: TarInput, n: u64) needs { std.os.Libc } fails { Fault } {
+    if r.origin is .File { len } {
+        if n > len - min(r.pos, len) { fail truncated() }
+        // past the buffer, the next fill reads from the new position
+        r.at = min(r.at + n, r.end)
+        r.pos += n
+        return
+    }
+    let left = n
+    while left > 0 {
+        let k = min(r.fill()?, left)
+        if k == 0 { fail truncated() }
+        r.advance(k)
+        left -= k
+    }
+}
+
+/// The data of an extended header, with its padding skipped.
+priv fn TarInput.read_extended(mut r: TarInput, size: u64) -> Vec<u8> needs { std.os.Libc } fails { Fault } {
+    if size > 1 << 30 { fail fatal("tar extended header too large") }
+    let v = Vec.zeroed_u8(size)
+    r.read_exact(mut v.view_of_mut())?
+    r.skip(pad(size))?
+    v
+}
+
+/// Padding after `n` bytes of member data.
+priv fn pad(n: u64) -> u64 { (512 - n % 512) % 512 }
+
+/// Skips `size` bytes of member data and their padding.
+priv fn TarInput.skip_data(mut r: TarInput, size: u64) needs { std.os.Libc } fails { Fault } {
+    r.skip(size.saturating_add(pad(size)))?
+}
+
+// ---------------------------------------------------------------- pax
+
+/// A sparse map entry: `len` stored bytes at logical offset `off`.
+@derive(Copy, Eq, Show)
+pub struct Chunk {
+    off: u64
+    len: u64
+}
+
+struct Record {
+    key: Vec<u8>
+    value: Vec<u8>
+}
+
+/// The records of a pax extended header.
+struct Pax {
+    records: Vec<Record> = []
+    /// GNU sparse 0.0: repeated offset and numbytes records, in order.
+    sparse: Vec<Chunk> = []
+    /// The last offset has no numbytes yet, or an earlier one never got it.
+    open: bool = false
+    unpaired: bool = false
+}
+
+priv fn Pax.get(p: Pax, key: [u8]) -> Option<[u8]> from { p } {
+    let i = p.records.len()
+    while i > 0 {
+        i -= 1
+        if std.bytes.eq(p.records[i].key, key) { return .Some(p.records[i].value.view_of()) }
+    }
+    .None
+}
+
+priv fn malformed_pax() -> Fault { fatal("malformed pax extended header") }
+
+priv fn Pax.parse(mut p: Pax, d: [u8]) fails { Fault } {
+    let at: u64 = 0
+    // the records may be padded with NULs
+    while at < d.len && d[at] != 0 {
+        let space = std.bytes.find_byte(d, at, d.len, ' ')
+        if space == d.len { fail malformed_pax() }
+        let .Some(len) = parse_saturated(d[at..space]) else { fail malformed_pax() }
+        if len == 0 || len > d.len - at { fail malformed_pax() }
+        let end = at + len
+        if d[end - 1] != '\n' || space + 1 > end - 1 { fail malformed_pax() }
+        let eq = std.bytes.find_byte(d, space + 1, end - 1, '=')
+        if eq == end - 1 { fail malformed_pax() }
+        let key = d[space + 1..eq]
+        let value = d[eq + 1..end - 1]
+        let is_offset = std.bytes.eq(key, b"GNU.sparse.offset")
+        if is_offset || std.bytes.eq(key, b"GNU.sparse.numbytes") {
+            let .Some(n) = parse_saturated(value) else { fail malformed_pax() }
+            if is_offset {
+                if p.open { p.unpaired = true }
+                p.sparse.push(Chunk { off: n, len: 0 })
+            } else {
+                if !p.open { fail fatal("pax sparse map: numbytes without offset") }
+                let last = p.sparse.len() - 1
+                p.sparse[last].len = n
+            }
+            p.open = is_offset
+        } else {
+            p.records.push(Record { key: key.to_vec(), value: value.to_vec() })
+        }
+        at = end
+    }
+}
+
+// ---------------------------------------------------------------- members
+
+struct Member {
+    typeflag: u8
+    name: Vec<u8>
+    linkname: Vec<u8>
+    /// Permissions, owner and time.
+    meta: Meta
+    /// Bytes of member data in the archive.
+    size: u64
+    major: u32
+    minor: u32
+    sparse: Sparse
+}
+
+enum Sparse {
+    No
+    Map { map: Vec<Chunk>, real: u64 }
+    /// pax 1.0: the map is at the start of the data.
+    InData { real: u64 }
+}
+
+/// Headers that apply to the next member.
+struct Pending {
+    pax: Option<Pax>
+    name: Option<Vec<u8>>
+    link: Option<Vec<u8>>
+}
+
+priv fn num_field(f: [u8], what: str) -> Num fails { Fault } {
+    let .Some(n) = parse_numeric(f) else { fail fatal("invalid $what field in tar header") }
+    n
+}
+
+priv fn unsigned_field(f: [u8], what: str) -> u64 fails { Fault } {
+    let n = num_field(f, what)?
+    if n.negative && n.abs > 0 { fail fatal("negative $what in tar header") }
+    n.abs
+}
+
+priv fn sat32(v: u64) -> u32 { min(v, 0xFFFF_FFFF).to_u32() }
+
+/// Whether the header checksum fits, summing the bytes as unsigned or as signed.
+pub fn checksum_ok(h: [u8]) -> bool {
+    let .Some(stored) = parse_numeric(h[148..156]) else { return false }
+    let unsigned: i64 = 0
+    let high: i64 = 0
+    for i in 0..512 {
+        let b: u8 = if i >= 148 && i < 156 { ' ' } else { h[i] }
+        unsigned += b.to_i64()
+        high += (b >> 7).to_i64()
+    }
+    stored.to_signed() == unsigned || stored.to_signed() == unsigned - 256 * high
+}
+
+/// Appends old-GNU sparse entries: 12-byte offset and 12-byte numbytes fields.
+priv fn gnu_sparse_entries(area: [u8], mut out: Vec<Chunk>) fails { Fault } {
+    for i in 0..area.len / 24 {
+        let e = area[i * 24..i * 24 + 24]
+        if all_zero(e) { continue }
+        let off = unsigned_field(e[..12], "sparse offset")?
+        out.push(Chunk { off, len: unsigned_field(e[12..], "sparse numbytes")? })
+    }
+}
+
+priv fn all_zero(b: [u8]) -> bool {
+    for x in b {
+        if x != 0 { return false }
+    }
+    true
+}
+
+/// A `GNU.sparse.map` value: comma-separated offsets and lengths.
+pub fn parse_map_list(v: [u8]) -> Vec<Chunk> fails { Fault } {
+    let out: Vec<Chunk> = []
+    let from: u64 = 0
+    while v.len > 0 && from <= v.len {
+        let comma = std.bytes.find_byte(v, from, v.len, ',')
+        let end = if comma < v.len { std.bytes.find_byte(v, comma + 1, v.len, ',') } else { comma }
+        if comma == v.len { fail fatal("malformed GNU.sparse.map") }
+        let .Some(off) = parse_saturated(v[from..comma]) else { fail fatal("malformed GNU.sparse.map") }
+        let .Some(len) = parse_saturated(v[comma + 1..end]) else { fail fatal("malformed GNU.sparse.map") }
+        out.push(Chunk { off, len })
+        from = end + 1
+    }
+    out
+}
+
+/// Checks a sparse map and turns it into regions stored from `src_off` on, `avail` bytes at most.
+pub fn sparse_regions(map: [Chunk], real: u64, src_off: u64, avail: u64) -> Vec<Region> fails { Fault } {
+    let out = Vec.new<Region>()
+    let end: u64 = 0
+    let stored: u64 = 0
+    for c in map {
+        if c.len > std.u64.MAX - c.off { fail fatal("invalid sparse map") }
+        if c.off < end || c.off + c.len > real {
+            fail fatal("invalid sparse map: regions overlap, are out of order or exceed the size")
+        }
+        end = c.off + c.len
+        if c.len > avail - stored { fail fatal("invalid sparse map: more data than the member holds") }
+        if c.len > 0 { out.push(Region { off: c.off, len: c.len, src_off: src_off + stored }) }
+        stored += c.len
+    }
+    out
+}
+
+/// Reads the decimal map at the start of a pax 1.0 sparse member's data. Returns the map and the
+/// number of bytes it takes (a multiple of 512).
+priv fn read_map_in_data(mut r: TarInput, size: u64) -> (Vec<Chunk>, u64) needs { std.os.Libc } fails { Fault } {
+    let map: Vec<Chunk> = []
+    let blk: [u8; 512] = [0u8; 512]
+    let digits: Vec<u8> = []
+    // numbers read, and the total that the first one announces
+    let count: u64 = 0
+    let want: u64 = std.u64.MAX
+    let used: u64 = 0
+    while count < want {
+        if size - used < 512 { fail fatal("malformed GNU sparse 1.0 map") }
+        r.read_exact(mut blk)?
+        used += 512
+        for b in blk {
+            if b != '\n' {
+                digits.push(b)
+                if digits.len() > 40 { fail fatal("malformed GNU sparse 1.0 map") }
+                continue
+            }
+            let .Some(n) = parse_decimal(digits) else { fail fatal("malformed GNU sparse 1.0 map") }
+            digits.clear()
+            if count == 0 {
+                if n > std.u64.MAX / 4 { fail fatal("malformed GNU sparse 1.0 map") }
+                want = 1 + 2 * n
+            } else if count % 2 == 1 {
+                map.push(Chunk { off: n, len: 0 })
+            } else {
+                let last = map.len() - 1
+                map[last].len = n
+            }
+            count += 1
+            if count == want { break }
+        }
+    }
+    (move map, used)
+}
+
+/// Looks `key` up in the member's own extended header, then in the global one.
+priv fn pick(x: Pax, g: Pax, key: [u8]) -> Option<[u8]> from { x, g } {
+    if x.get(key) is .Some(v) { return .Some(v) }
+    g.get(key)
+}
+
+/// A decimal pax value, or `other` without one.
+priv fn pick_number(x: Pax, g: Pax, key: str, other: u64) -> u64 fails { Fault } {
+    let .Some(v) = pick(x, g, key) else { return other }
+    let .Some(n) = parse_saturated(v) else { fail fatal("invalid pax value for $key") }
+    n
+}
+
+priv fn real_size(x: Pax, g: Pax, key: str) -> u64 fails { Fault } {
+    if pick(x, g, key) is .None { fail fatal("pax sparse member without $key") }
+    pick_number(x, g, key, 0)?
+}
+
+priv fn build_member(h: [u8], move next: Pending, g: Pax, mut r: TarInput) -> Member
+    needs { std.os.Libc } fails { Fault }
+{
+    let Pending { pax, name: long_name, link: long_link } = move next
+    let x = (move pax) ?? Pax {}
+    let posix = std.bytes.eq(h[257..263], b"ustar\x00")
+    let gnu = std.bytes.eq(h[257..265], b"ustar  \x00")
+    let typeflag = h[156]
+    let name = Vec.new<u8>()
+    if posix && h[345] != 0 {
+        name.push_bytes(cstr(h[345..500]))
+        name.push('/')
+    }
+    name.push_bytes(cstr(h[0..100]))
+    if move long_name is .Some(l) { name = move l }
+    if pick(x, g, b"path") is .Some(v) { name = v.to_vec() }
+    let linkname = cstr(h[157..257]).to_vec()
+    if move long_link is .Some(l) { linkname = move l }
+    if pick(x, g, b"linkpath") is .Some(v) { linkname = v.to_vec() }
+
+    let perm = (unsigned_field(h[100..108], "mode")? & 0xFFF).to_u16()
+    let uid = unsigned_field(h[108..116], "uid")?
+    let gid = unsigned_field(h[116..124], "gid")?
+    let mtime = num_field(h[136..148], "mtime")?.to_signed()
+    let size = unsigned_field(h[124..136], "size")?
+    uid = pick_number(x, g, "uid", uid)?
+    gid = pick_number(x, g, "gid", gid)?
+    if pick(x, g, b"mtime") is .Some(v) {
+        let .Some(t) = parse_pax_time(v) else { fail fatal("invalid pax value for mtime") }
+        mtime = t
+    }
+    size = pick_number(x, g, "size", size)?
+    let major: u64 = 0
+    let minor: u64 = 0
+    if posix || gnu {
+        major = unsigned_field(h[329..337], "devmajor")?
+        minor = unsigned_field(h[337..345], "devminor")?
+    }
+
+    let sparse = Sparse.No
+    if typeflag == 'S' {
+        if !gnu { fail fatal("sparse member without GNU header") }
+        let map: Vec<Chunk> = []
+        gnu_sparse_entries(h[386..482], mut map)?
+        let real = unsigned_field(h[483..495], "real size")?
+        let more = h[482] != 0
+        let e: [u8; 512] = [0u8; 512]
+        while more {
+            r.read_exact(mut e)?
+            gnu_sparse_entries(e[..504], mut map)?
+            more = e[504] != 0
+        }
+        sparse = .Map { map: move map, real }
+    } else if is_plain(typeflag) {
+        let is_v1 = match pick(x, g, b"GNU.sparse.major") { .Some(v) => std.bytes.eq(v, b"1"), .None => false }
+        if is_v1 {
+            if pick(x, g, b"GNU.sparse.minor") is .Some(v) {
+                if !std.bytes.eq(v, b"0") { fail fatal("unsupported GNU sparse format version") }
+            }
+            sparse = .InData { real: real_size(x, g, "GNU.sparse.realsize")? }
+        } else if pick(x, g, b"GNU.sparse.map") is .Some(v) {
+            sparse = .Map { map: parse_map_list(v)?, real: real_size(x, g, "GNU.sparse.size")? }
+        } else if x.sparse.len() > 0 {
+            if x.open || x.unpaired { fail fatal("pax sparse map: offset without numbytes") }
+            sparse = .Map { map: x.sparse.clone(), real: real_size(x, g, "GNU.sparse.size")? }
+        }
+        if !(sparse is .No) {
+            if pick(x, g, b"GNU.sparse.name") is .Some(v) { name = v.to_vec() }
+        }
+    }
+    let meta = Meta { perm, uid: sat32(uid), gid: sat32(gid), mtime }
+    Member {
+        typeflag, name: move name, linkname: move linkname, meta, size, major: sat32(major), minor: sat32(minor),
+        sparse: move sparse,
+    }
+}
+
+/// Type flags of regular files, in any tar format.
+priv fn is_plain(typeflag: u8) -> bool { typeflag == '0' || typeflag == 0 || typeflag == '7' }
+
+// ---------------------------------------------------------------- spool
+
+/// File data of archives that cannot be read again: an unlinked temporary file, written through a
+/// buffer.
+struct Spool {
+    /// -1 until there is something to spool.
+    fd: i32
+    /// Its number in `Tree.sources`.
+    src: u32 = 0
+    len: u64 = 0
+    buf: Vec<u8> = []
+}
+
+priv const SPOOL_BUFFER: u64 = 1_048_576
+
+priv fn Spool.create(mut sp: Spool, mut t: Tree) needs { std.os.Libc, std.sys.Env } fails { Fault } {
+    let dir = Vec.new<u8>()
+    if std.os.env_bytes("TMPDIR") is .Some(d) { dir.push_bytes(d) }
+    if dir.len() == 0 { dir.push_bytes(b"/tmp") }
+    for k in 0..1000 {
+        let name = "kext2-spool-${std.os.current_pid()}-$k"
+        let path = join_path(dir, name)
+        sp.fd = try { open_fd(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0x180)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST { continue }
+                fail io_fault("cannot create spool file", code)
+            },
+        }
+        std.os.unlink_bytes_quiet(path)
+        sp.src = t.sources.len().to_u32()
+        t.sources.push(Source { fd: sp.fd, name: "spool" })
+        return
+    }
+    fail fatal("cannot create spool file")
+}
+
+/// Moves `n` bytes from the archive to the spool.
+priv fn Spool.append(mut sp: Spool, mut r: TarInput, n: u64) needs { std.os.Libc } fails { Fault } {
+    let left = n
+    while left > 0 {
+        let k = min(r.fill()?, left)
+        if k == 0 { fail truncated() }
+        let d = r.buf.view_range(r.at, r.at + k)
+        if k >= SPOOL_BUFFER / 2 {
+            sp.flush()?
+            sp.write(d)?
+        } else {
+            sp.buf.push_bytes(d)
+            if sp.buf.len() >= SPOOL_BUFFER { sp.flush()? }
+        }
+        r.advance(k)
+        sp.len += k
+        left -= k
+    }
+}
+
+priv fn Spool.flush(mut sp: Spool) needs { std.os.Libc } fails { Fault } {
+    if sp.buf.len() == 0 { return }
+    sp.write(sp.buf)?
+    sp.buf.clear()
+}
+
+priv fn Spool.write(sp: Spool, d: [u8]) needs { std.os.Libc } fails { Fault } {
+    try { write_full(sp.fd, d)? } catch { std.os.Errno { code } => fail io_fault("spool file", code) }
+}
+
+// ---------------------------------------------------------------- archives
+
+/// Copies tar archive `src` (`-` = standard input) into image directory `target`.
+pub fn add_tar(mut s: Scan, src: [u8], target: u32)
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { Fault }
+{
+    let name = show(src)
+    let piped = std.bytes.eq(src, b"-")
+    let len: u64 = 0
+    let fd: i32 = 0
+    if !piped {
+        len = regular_file(src)?.size
+        fd = try { open_fd(src, std.os.O_RDONLY, 0)? } catch { std.os.Errno { code } => fail io_fault(name, code) }
+    }
+    let magic: [u8; 6] = [0u8; 6]
+    let n = try { read_full(fd, mut magic)? } catch {
+        std.os.Errno { code } => fail io_fault(if piped { "standard input" } else { name }, code),
+    }
+    let format = detect(magic[..n])
+    let ch = std.sync.Channel.new<Piece>(4)
+    defer std.sync.Channel.release(move ch)
+    if format == .None {
+        // the write phase reads the file data of an archive file from the archive itself
+        let direct = NONE
+        if !piped {
+            direct = s.tree.sources.len().to_u32()
+            s.tree.sources.push(Source { fd, name: name.clone() })
+        }
+        let r = TarInput {
+            origin: if piped { .Pipe } else { .File { len } }, fd, ch,
+            buf: Vec.zeroed_u8(if piped { 1_048_576 } else { 65536 }), at: 0, end: 0, pos: 0,
+        }
+        if piped {
+            for i in 0..n { r.buf[i] = magic[i] }
+            r.end = n
+        }
+        read_archive(mut s, mut r, direct, target, name)?
+        return
+    }
+    let threads = thread_count()
+    let failure: Option<Fault> = .None
+    scope {
+        let decoder = fork { pump(format, fd, magic[..n], threads, ch) }
+        let r = TarInput { origin: .Pieces, fd, ch, buf: [], at: 0, end: 0, pos: 0 }
+        failure = try { read_archive(mut s, mut r, NONE, target, name)?; .None } catch { f => .Some(f) }
+        // stops the decoder if the archive ended early
+        ch.close()
+        std.tasks.Task.join_ok(move decoder)
+    }
+    if !piped { close_fd(fd) }
+    if move failure is .Some(f) { fail f }
+}
+
+priv fn read_archive(mut s: Scan, mut r: TarInput, direct: u32, target: u32, name: str)
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Env } fails { Fault }
+{
+    let spool = Spool { fd: -1 }
+    try {
+        read_members(mut s, mut r, direct, mut spool, target)?
+        spool.flush()?
+    } catch { f => fail fatal("$name: ${f.msg}") }
+}
+
+priv fn read_members(mut s: Scan, mut r: TarInput, direct: u32, mut spool: Spool, target: u32)
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Env } fails { Fault }
+{
+    let global = Pax {}
+    // directory members that were ignored as duplicates
+    let ignored: Map<Vec<u8>, bool> = Map.new()
+    let next = Pending { pax: .None, name: .None, link: .None }
+    let h: [u8; 512] = [0u8; 512]
+    loop {
+        let n = r.read(mut h)?
+        if n == 0 && next.pax is .None && next.name is .None && next.link is .None { return }
+        if n != 512 { fail truncated() }
+        if all_zero(h) { return }
+        if !checksum_ok(h) { fail fatal("bad header checksum at offset ${r.pos - 512}") }
+        let size = unsigned_field(h[124..136], "size")?
+        match h[156] {
+            'L' => { next.name = .Some(cstr(r.read_extended(size)?).to_vec()) },
+            'K' => { next.link = .Some(cstr(r.read_extended(size)?).to_vec()) },
+            'g' => global.parse(r.read_extended(size)?)?,
+            'x' => {
+                let x = Pax {}
+                x.parse(r.read_extended(size)?)?
+                next.pax = .Some(move x)
+            },
+            _ => {
+                let this = std.mem.replace(mut next, Pending { pax: .None, name: .None, link: .None })
+                let m = build_member(h, move this, global, mut r)?
+                add_member(mut s, mut r, direct, mut spool, target, move m, mut ignored)?
+            },
+        }
+    }
+}
+
+priv fn add_member(
+    mut s: Scan, mut r: TarInput, direct: u32, mut spool: Spool, target: u32, move m: Member,
+    mut ignored: Map<Vec<u8>, bool>,
+) needs { std.os.Libc, std.sys.Stdio, std.sys.Env } fails { Fault } {
+    let t = m.typeflag
+    if t == 'M' { fail fatal("multi-volume archives are not supported") }
+    if t == 'V' { return r.skip_data(m.size)? }
+    let slash = m.name.len() > 0 && m.name[m.name.len() - 1] == '/'
+    let is_dir = t == '5' || t == 'D' || (is_plain(t) && slash && m.sparse is .No)
+    let (comps, dotdot) = components(m.name)
+    if dotdot {
+        warn("skipping tar member ${show(m.name)}: '..' in path")
+        return r.skip_data(m.size)?
+    }
+    if comps.len() == 0 {
+        if is_dir {
+            let meta = s.squash(.Dir, m.meta)
+            s.tree.merge_meta(target, meta)
+        } else {
+            warn("skipping tar member with an empty name (${show(m.name)})")
+        }
+        return r.skip_data(m.size)?
+    }
+    let ndirs = comps.len() - 1
+    // members below a directory member that was ignored (R-IN-3 step 4)
+    if ignored.len() > 0 {
+        for i in 1..ndirs + 1 {
+            if ignored.lookup(join_components(m.name, comps, i)) is .Some(_) {
+                warn("ignoring ${show(m.name)}: below an ignored duplicate entry")
+                return r.skip_data(m.size)?
+            }
+        }
+    }
+    let parent = s.tree.ensure_dirs(target, m.name, comps.view_of()[..ndirs], m.name)?
+    let base = comps[ndirs].of(m.name)
+    if t == '1' {
+        add_hard_link(mut s, m, parent, base, target)?
+        return r.skip_data(m.size)?
+    }
+    let kind: Kind = if is_dir { .Dir } else {
+        match t {
+            '2' => .Symlink { target: s.tree.store(m.linkname) },
+            '3' => .Chr { major: m.major, minor: m.minor },
+            '4' => .Blk { major: m.major, minor: m.minor },
+            '6' => .Fifo,
+            _ => {
+                if !is_plain(t) && t != 'S' {
+                    let shown: [u8; 1] = [t]
+                    warn("tar member ${show(m.name)}: unknown type '${show(shown)}', treated as a regular file")
+                }
+                .Reg { size: 0, data: .Zero }
+            },
+        }
+    }
+    let meta = s.squash(kind, Meta { perm: if t == '2' { 0x1FF } else { m.meta.perm }, ..m.meta })
+    let added = s.tree.add_entry(parent, base, Node { kind, meta })
+    if is_dir && added == .Ignored { ignored.insert(join_components(m.name, comps, comps.len()), true) }
+    let id = NONE
+    if kind is .Reg { .. } && added is .New { id: new } { id = new }
+    if id == NONE { return r.skip_data(m.size)? }
+
+    // regular file data
+    let used: u64 = 0
+    let map: Vec<Chunk> = []
+    let real = m.size
+    let Member { sparse, size, .. } = move m
+    match move sparse {
+        .No => map.push(Chunk { off: 0, len: size }),
+        .Map { map: given, real: total } => {
+            map = move given
+            real = total
+        },
+        .InData { real: total } => {
+            let (given, taken) = read_map_in_data(mut r, size)?
+            map = move given
+            used = taken
+            real = total
+        },
+    }
+    if direct == NONE && spool.fd < 0 { spool.create(mut s.tree)? }
+    let regions = sparse_regions(map, real, if direct == NONE { spool.len } else { r.pos }, size - used)?
+    let stored: u64 = 0
+    for g in regions { stored += g.len }
+    if direct == NONE { spool.append(mut r, stored)? } else { r.skip(stored)? }
+    r.skip((size - used - stored).saturating_add(pad(size)))?
+    let data: Data = .Zero
+    if regions.len() > 0 {
+        let src = if direct == NONE { spool.src } else { direct }
+        data = .Source { src, first: s.tree.regions.len(), count: regions.len().to_u32() }
+        s.tree.regions.append_copy(regions)
+    }
+    s.tree.nodes[id.to_u64()].kind = .Reg { size: real, data }
+}
+
+priv fn add_hard_link(mut s: Scan, m: Member, parent: u32, base: [u8], target: u32)
+    needs { std.sys.Stdio } fails { Fault }
+{
+    let (comps, dotdot) = components(m.linkname)
+    if dotdot {
+        warn("skipping hard link ${show(m.name)}: '..' in target")
+        return
+    }
+    let to = s.tree.lookup(target, m.linkname, comps)
+    if to == NONE { fail fatal("hard link ${show(m.name)}: target ${show(m.linkname)} not found") }
+    if s.tree.nodes[to.to_u64()].is_dir() {
+        fail fatal("hard link ${show(m.name)}: target ${show(m.linkname)} is a directory")
+    }
+    let _ = s.tree.add_link(parent, base, to)
+}

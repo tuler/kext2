@@ -1,0 +1,208 @@
+/// Writing the image: chunks of consecutive blocks are rendered by several tasks and written in
+/// block order by the caller, to a file (temporary file and rename), a block device or a stream
+/// (standard output, pipes).
+namespace kext2
+
+/// Blocks per chunk (4 MiB).
+priv const CHUNK_BLOCKS: u64 = 1024
+/// Zero ranges up to this size are written rather than left as holes.
+priv const MAX_GAP: u64 = 65536
+
+/// Where the image goes.
+@derive(Copy, Eq)
+enum Sink {
+    /// Regular file: written through a temporary file, renamed at the end.
+    File
+    /// Block device, written in place, every block explicitly.
+    Device
+    /// Standard output or another target without positions: sequential writes.
+    Stream
+}
+
+/// A rendered chunk, or the failure to render it.
+struct Rendered {
+    index: u64
+    buf: Vec<u8>
+    marks: Vec<Run>
+    fault: Option<Fault>
+}
+
+struct Temp {
+    path: Vec<u8>
+    fd: i32
+}
+
+/// Creates `.{base}.kext2-{pid}-{k}.tmp` next to `dest`, with the permissions of the file it will
+/// replace.
+priv fn create_temp(dest: [u8]) -> Temp needs { std.os.Libc } fails { Fault } {
+    let slash = dest.len
+    while slash > 0 && dest[slash - 1] != '/' { slash -= 1 }
+    let dir = if slash == 0 { b"./"[..] } else { dest[..slash] }
+    let old = stat_path(dest)
+    for k in 0..1000 {
+        let path = dir.to_vec()
+        path.push('.')
+        path.push_bytes(dest[slash..])
+        path.push_str(".kext2-${std.os.current_pid()}-$k.tmp")
+        let fd = try { open_fd(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0x1B6)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST { continue }
+                fail io_fault(show(path), code)
+            },
+        }
+        if old is .Some(st) { let _ = try std.os.fchmod(fd, st.perm.to_u32()) }
+        return Temp { path: move path, fd }
+    }
+    fail fatal("cannot create a temporary file next to the image")
+}
+
+/// Rendering tasks: `KEXT2_THREADS`, or the number of CPUs up to 8.
+pub fn thread_count() -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+    if std.os.env_bytes("KEXT2_THREADS") is .Some(v) {
+        if parse_decimal(v) is .Some(n) { return max(1, min(n, 64)) }
+    }
+    max(1, min(std.tasks.Tasks.width(), 8))
+}
+
+/// Writes the whole image to `path` (`-` = standard output).
+pub fn write_image(im: Image, path: [u8], threads: u64)
+    needs { std.os.Libc, std.tasks.Tasks } fails { Fault }
+{
+    if std.bytes.eq(path, b"-") { return write_chunks(im, .Stream, 1, "write", threads)? }
+    let kind: u16 = match stat_path(path) { .Some(st) => st.kind, .None => S_IFREG }
+    if kind == S_IFDIR { fail fatal("${show(path)}: is a directory") }
+    if kind != S_IFREG {
+        let fd = try { open_fd(path, std.os.O_WRONLY, 0)? } catch {
+            std.os.Errno { code } => fail io_fault(show(path), code),
+        }
+        defer close_fd(fd)
+        if kind == S_IFBLK { return write_chunks(im, .Device, fd, "block device", threads)? }
+        return write_chunks(im, .Stream, fd, "write", threads)?
+    }
+    let temp = create_temp(path)?
+    defer close_fd(temp.fd)
+    errdefer std.os.unlink_bytes_quiet(temp.path)
+    let name = show(temp.path)
+    try {
+        let out = std.os.from_raw(temp.fd)
+        defer { let _ = std.os.into_raw(move out) }
+        std.os.ftruncate(mut out, im.plan.geo.blocks * BS)?
+    } catch { std.os.Errno { code } => fail io_fault(name, code) }
+    write_chunks(im, .File, temp.fd, name, threads)?
+    try { std.os.rename_bytes(temp.path, path)? } catch { std.os.Errno { code } => fail io_fault(show(path), code) }
+}
+
+/// Renders all chunks with `threads` tasks and writes them in order to `fd`, named `name` in errors.
+priv fn write_chunks(im: Image, sink: Sink, fd: i32, name: str, threads: u64)
+    needs { std.os.Libc, std.tasks.Tasks } fails { Fault }
+{
+    let total = im.plan.geo.blocks
+    let nchunks = div_ceil(total, CHUNK_BLOCKS)
+    let workers = min(threads, nchunks)
+    // Holes in a regular output file pay off when the image is mostly zero; when little of it is
+    // zero, writing the zeros is cheaper than the host filesystem's handling of many holes.
+    let dense = sink != .File || im.payload() >= total * BS / 8 * 7
+    // A worker takes a buffer before it takes a chunk, so the chunk to be written next always has
+    // one, and the buffers bound how far rendering runs ahead.
+    let buffers = min(workers + 2, nchunks)
+    let free = std.sync.Channel.new<Vec<u8>>(buffers)
+    let done = std.sync.Channel.new<Rendered>(buffers)
+    defer std.sync.Channel.release(move free)
+    defer std.sync.Channel.release(move done)
+    for _ in 0..buffers { let _ = free.send(Vec.new()) }
+    let next = std.sync.Atomic.new<u64>(0)
+    let failure: Option<Fault> = .None
+    scope {
+        let rendering = fork { render_all(im, workers, nchunks, next, free, done) }
+        failure = try { write_ordered(sink, fd, name, dense, total, free, done)?; .None } catch { f => .Some(f) }
+        free.close()
+        std.tasks.Task.join_ok(move rendering)
+    }
+    if move failure is .Some(f) { fail f }
+}
+
+priv fn render_all(
+    im: Image, workers: u64, nchunks: u64, next: std.sync.Atomic<u64>, free: std.sync.Channel<Vec<u8>>,
+    done: std.sync.Channel<Rendered>,
+) needs { std.os.Libc, std.tasks.Tasks } {
+    std.tasks.parallel_for(workers) { _ => render_some(im, nchunks, next, free, done) }
+}
+
+/// Renders chunks until none is left or the writer has given up.
+priv fn render_some(
+    im: Image, nchunks: u64, next: std.sync.Atomic<u64>, free: std.sync.Channel<Vec<u8>>,
+    done: std.sync.Channel<Rendered>,
+) needs { std.os.Libc } {
+    let open = OpenFile { node: NONE, fd: -1 }
+    while !free.is_closed() {
+        let .Ok(buf) = try free.recv() else { break }
+        let index = next.fetch_add(1, .Relaxed)
+        if index >= nchunks { break }
+        if buf.len() == 0 { buf = Vec.zeroed_u8(CHUNK_BLOCKS * BS) }
+        let from = index * CHUNK_BLOCKS
+        let to = min(from + CHUNK_BLOCKS, im.plan.geo.blocks)
+        let marks = Vec.new<Run>()
+        let fault: Option<Fault> = try {
+            im.render(from, to, mut buf.slice_mut(0, (to - from) * BS), mut marks, mut open)?
+            .None
+        } catch { f => .Some(f) }
+        if done.send(Rendered { index, buf: move buf, marks: move marks, fault: move fault }) is .Err(_) { break }
+    }
+    close_fd(open.fd)
+}
+
+/// Writes the chunks in order as they come in, handing their buffers back.
+priv fn write_ordered(
+    sink: Sink, fd: i32, name: str, dense: bool, total: u64, free: std.sync.Channel<Vec<u8>>,
+    done: std.sync.Channel<Rendered>,
+) needs { std.os.Libc } fails { Fault } {
+    let waiting = Vec.new<Rendered>()
+    for index in 0..div_ceil(total, CHUNK_BLOCKS) {
+        let Rendered { buf, marks, .. } = move next_chunk(index, done, mut waiting)?
+        let off = index * CHUNK_BLOCKS * BS
+        let len = min(total * BS - off, CHUNK_BLOCKS * BS)
+        try {
+            if sink == .Stream {
+                write_full(fd, buf.view_range(0, len))?
+            } else if dense {
+                write_at(fd, buf.view_range(0, len), off)?
+            } else {
+                for r in coalesce(marks, len) { write_at(fd, buf.view_range(r.start, r.start + r.len), off + r.start)? }
+            }
+        } catch { std.os.Errno { code } => fail io_fault(name, code) }
+        // rendering only writes inside the marks: clearing them makes the buffer zero again
+        for r in marks { std.slice.fill(mut buf.slice_mut(r.start, r.start + r.len), 0) }
+        let _ = free.send(move buf)
+    }
+}
+
+/// Chunk `index`, keeping the ones that come before it is ready in `waiting`.
+priv fn next_chunk(index: u64, done: std.sync.Channel<Rendered>, mut waiting: Vec<Rendered>) -> Rendered fails { Fault } {
+    loop {
+        for i in 0..waiting.len() {
+            if waiting[i].index == index { return waiting.swap_remove(i) ?? Rendered { index, buf: [], marks: [], fault: .None } }
+        }
+        let .Ok(r) = try done.recv() else { fail fatal("the rendering tasks stopped") }
+        let Rendered { index: got, buf, marks, fault } = move r
+        if move fault is .Some(f) { fail f }
+        waiting.push(Rendered { index: got, buf: move buf, marks: move marks, fault: .None })
+    }
+}
+
+/// Widens byte ranges to 4 KiB boundaries (within `len`), since host filesystems handle partial-page
+/// holes badly, and merges those separated by at most `MAX_GAP` bytes, for fewer, larger writes and
+/// fewer tiny holes.
+pub fn coalesce(marks: [Run], len: u64) -> Vec<Run> {
+    let out = Vec.new<Run>()
+    for r in marks {
+        let start = r.start / BS * BS
+        let end = min(div_ceil(r.start + r.len, BS) * BS, len)
+        let n = out.len()
+        if n > 0 && start <= out[n - 1].start + out[n - 1].len + MAX_GAP {
+            out[n - 1].len = max(end, out[n - 1].start + out[n - 1].len) - out[n - 1].start
+        } else {
+            out.push(Run { start, len: end - start })
+        }
+    }
+    out
+}

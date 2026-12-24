@@ -1,0 +1,126 @@
+/// kext2: builds ext2 filesystem images from host directories, tar archives and device tables,
+/// without root privileges.
+///
+/// The work is done in three phases (SPEC §3): the scan (`scan.blood`, `tar.blood`,
+/// `devtable.blood`) builds an in-memory tree, the plan (`plan.blood`) fixes the geometry and the
+/// place of every inode and block, and the write phase (`image.blood`, `write.blood`) renders the
+/// image in block order.
+namespace kext2
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let args = Vec.new<Vec<u8>>()
+    for a in move std.os.args_bytes() { args.push(a.into_vec()) }
+    provide { HostSys, std.tasks.PoolTasks } {
+        try {
+            match move parse_args(args)? {
+                .Help => { let _ = try std.sys.Stdio.write_err_bytes(USAGE) },
+                .Version => { let _ = try std.sys.Stdio.write_out("kext2 $VERSION\n") },
+                .Run { options } => build(options)?,
+            }
+            0
+        } catch {
+            Fault { msg, usage } => {
+                std.sys.Stdio.eprintln("kext2: $msg")
+                if usage { std.sys.Stdio.eprintln("Try 'kext2 --help' for more information.") }
+                1
+            },
+        }
+    }
+}
+
+/// Filesystem time (R-TIME-1).
+priv fn filesystem_time(time: TimeMode) -> i64 needs { std.sys.Env, std.sys.Clock } fails { Fault } {
+    match time {
+        .Fake => 0,
+        .Fixed { secs } | .Clamp { secs } => secs,
+        .Default => {
+            if std.os.env_bytes("SOURCE_DATE_EPOCH") is .Some(v) {
+                if v.len() > 0 {
+                    let secs = parse_decimal(v) ?? std.u64.MAX
+                    if secs > 0x7FFF_FFFF { fail fatal("invalid SOURCE_DATE_EPOCH '${show(v)}'") }
+                    return secs.to_i64()
+                }
+            }
+            min(std.sys.Clock.wall().ns.to_u64() / 1_000_000_000, 0x7FFF_FFFF).to_i64()
+        },
+    }
+}
+
+/// Builds the image described by `o`.
+pub fn build(o: Options)
+    needs { HostSys, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Fault }
+{
+    let t_fs = filesystem_time(o.time)?
+    let t0 = std.sys.Clock.now()
+    let existing: Option<HostStat> = if std.bytes.eq(o.image, b"-") { .None } else { stat_path(o.image) }
+    let tree = scan(o, t_fs, existing)?
+    let t1 = std.sys.Clock.now()
+    tree.sort_dirs()
+    let plan = make_plan(tree, o.free_space)?
+    let t2 = std.sys.Clock.now()
+    let im = Image.new(move tree, move plan, o.time, t_fs, o.label)
+    if o.verbose { describe(im) }
+    write_image(im, o.image, thread_count())?
+    if o.verbose {
+        let t3 = std.sys.Clock.now()
+        info("${im.tree.nodes.len()} nodes; scan ${secs(t1 - t0)} s, plan ${secs(t2 - t1)} s, write ${secs(t3 - t2)} s")
+    }
+}
+
+/// The scan phase: the tree of all layers.
+priv fn scan(o: Options, t_fs: i64, existing: Option<HostStat>) -> Tree
+    needs { HostSys, std.os.Libc, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { Fault }
+{
+    let s = Scan {
+        tree: Tree.new(t_fs), squash_uid: o.squash_uid, squash_perms: o.squash_perms, links: Map.new(), output: .None,
+    }
+    if existing is .Some(st) {
+        if st.kind == S_IFREG { s.output = .Some(st.id) }
+    }
+    // lost+found comes before the layers, so an input lost+found directory merges into it (R-RES-1)
+    let meta = Meta { perm: 0x1C0, uid: 0, gid: 0, mtime: t_fs }
+    let lost_found = s.tree.push(Node { kind: .Dir, meta, generated: true })
+    s.tree.link_child(ROOT, b"lost+found", lost_found)
+    for l in o.layers {
+        let src = show(l.src)
+        if l.kind != .Dir && !std.bytes.eq(l.src, b"-") && existing is .Some(out) {
+            if stat_path(l.src) is .Some(st) {
+                if st.id == out.id { fail fatal("$src is also the output image") }
+            }
+        }
+        let (comps, _) = components(l.path)
+        let target = s.tree.ensure_dirs(ROOT, l.path, comps, join_components(l.path, comps, comps.len()))?
+        match l.kind {
+            .Dir => {
+                info("copying from directory $src")
+                add_dir(mut s, l.src, target)?
+            },
+            .Tar => {
+                info("copying from tar archive $src")
+                add_tar(mut s, l.src, target)?
+            },
+            .DevTable => {
+                info("nodes fixup and creation from device table $src")
+                add_devtable(mut s, l.src, target)?
+            },
+        }
+    }
+    let Scan { tree, .. } = move s
+    tree
+}
+
+/// Nanoseconds as seconds with three decimals.
+priv fn secs(ns: u64) -> str {
+    let ms = (ns + 500_000) / 1_000_000
+    let frac = ms % 1000
+    let zeros = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${ms / 1000}.$zeros$frac"
+}
+
+priv fn describe(im: Image) needs { std.sys.Stdio } {
+    let g = im.plan.geo
+    info("block size $BS, ${g.blocks} blocks, ${g.groups} groups of ${g.bpg} blocks")
+    info("${g.inodes_count()} inodes (${g.ipg} per group, ${g.itb} inode-table blocks per group), ${g.inodes_count() - im.sb.free_inodes_count.to_u64()} used")
+    info("${im.plan.total_blocks_used} blocks of content, ${im.sb.free_blocks_count} free")
+    info("features: filetype sparse_super${if im.plan.large_file { " large_file" } else { "" }}")
+}

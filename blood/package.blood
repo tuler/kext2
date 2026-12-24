@@ -1,0 +1,10 @@
+/// kext2 in Blood: builds ext2 images from host directories, tar archives and device tables, byte
+/// for byte like the Rust implementation in `crates/kext2`.
+Package {
+    name: "kext2"
+    src: "."
+    entry: "kext2.main"
+    toolchain: "0.0.21"
+    deps: [Dep { name: "xz", source: .Blood }]
+    ffi: Ffi { symbols: ["readlinkat"] }
+}

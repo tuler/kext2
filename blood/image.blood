@@ -1,0 +1,392 @@
+/// Rendering (SPEC §10): any range of image blocks as a pure function of the tree, the plan and the
+/// input data, so several threads can render at once and the bytes do not depend on how many there
+/// are (R-REPRO-4).
+namespace kext2
+
+pub struct Image {
+    tree: Tree
+    plan: Plan
+    time: TimeMode
+    t_fs: i64
+    sb: Super
+    /// The group descriptor table.
+    gdt: Vec<u8>
+}
+
+/// The last host file a thread opened: files are often split over several extents.
+pub struct OpenFile {
+    node: u32
+    fd: i32
+}
+
+pub fn Image.new(move tree: Tree, move plan: Plan, time: TimeMode, t_fs: i64, label: [u8; 16]) -> Image {
+    let geo = plan.geo
+    let free_blocks: u64 = 0
+    let free_inodes: u64 = 0
+    let gdt = Vec.zeroed_u8(geo.gdb * BS)
+    for g in 0..geo.groups {
+        let bitmap = geo.block_bitmap(g).to_u32()
+        let unused = geo.ipg - plan.used_inodes[g].to_u64()
+        let d = GroupDesc {
+            block_bitmap: bitmap, inode_bitmap: bitmap + 1, inode_table: bitmap + 2,
+            free_blocks: plan.free_blocks[g].to_u16(), free_inodes: unused.to_u16(),
+            used_dirs: plan.used_dirs[g].to_u16(),
+        }
+        d.write(mut gdt.slice_mut(g * 32, g * 32 + 32))
+        free_blocks += plan.free_blocks[g]
+        free_inodes += unused
+    }
+    let sb = Super {
+        inodes_count: geo.inodes_count().to_u32(), blocks_count: geo.blocks.to_u32(),
+        free_blocks_count: free_blocks.to_u32(), free_inodes_count: free_inodes.to_u32(),
+        blocks_per_group: geo.bpg.to_u32(), inodes_per_group: geo.ipg.to_u32(), wtime: t_fs.to_u32(),
+        feature_ro_compat: FEATURE_RO_COMPAT_SPARSE_SUPER
+            | (if plan.large_file { FEATURE_RO_COMPAT_LARGE_FILE } else { 0 }),
+        volume_name: label,
+    }
+    Image { tree: move tree, plan: move plan, time, t_fs, sb, gdt: move gdt }
+}
+
+/// Final inode time of a node (R-TIME-3, R-TIME-4).
+pub fn Image.inode_time(im: Image, id: u32, mtime: i64) -> u32 {
+    let t = if id == ROOT { im.t_fs } else { mtime }
+    let fixed = match im.time {
+        .Fake => 0,
+        .Fixed { secs } => secs,
+        .Clamp { secs } => if t < secs { t } else { secs },
+        .Default => t,
+    }
+    let lo: i64 = std.i32.MIN.to_i64()
+    let hi: i64 = std.i32.MAX.to_i64()
+    (if fixed < lo { lo } else if fixed > hi { hi } else { fixed }).to_u32()
+}
+
+/// Estimated bytes of the image that hold data: metadata, directories, indirect blocks and the file
+/// bytes actually present.
+pub fn Image.payload(im: Image) -> u64 {
+    let p = im.plan
+    let blocks: u64 = 0
+    let bytes: u64 = 0
+    for g in 0..p.geo.groups {
+        blocks += p.geo.overhead(g) - p.geo.itb + div_ceil(p.used_inodes[g].to_u64(), IPB)
+    }
+    for id in 0..im.tree.nodes.len() {
+        if p.ino[id] == 0 { continue }
+        blocks += p.nb[id]
+        if im.tree.nodes[id].kind is .Reg { size, data } {
+            blocks -= div_ceil(size, BS)
+            match data {
+                .Zero => {},
+                .Host { .. } => { bytes += size },
+                .Source { first, count, .. } => {
+                    for i in first..first + count.to_u64() { bytes += im.tree.regions[i].len }
+                },
+            }
+        }
+    }
+    blocks * BS + bytes
+}
+
+/// Marks bytes `[at, at+len)` of a chunk as possibly non-zero, in ascending order.
+@inline
+priv fn mark(mut marks: Vec<Run>, at: u64, len: u64) {
+    if len == 0 { return }
+    let n = marks.len()
+    if n > 0 && marks[n - 1].start + marks[n - 1].len == at {
+        marks[n - 1].len += len
+    } else {
+        marks.push(Run { start: at, len })
+    }
+}
+
+/// Sets bits `[from, to)`.
+pub fn set_bits(mut b: [u8], from: u64, to: u64) {
+    let i = from
+    while i < to {
+        if i % 8 == 0 && to - i >= 8 {
+            let full = (to - i) / 8
+            std.slice.fill(mut b[i / 8..i / 8 + full], 0xFF)
+            i += full * 8
+        } else {
+            b[i / 8] = b[i / 8] | (1u8 << (i % 8).to_u8())
+            i += 1
+        }
+    }
+}
+
+/// Renders blocks `[from, to)` into the zeroed `buf`, marking what may be non-zero.
+pub fn Image.render(im: Image, from: u64, to: u64, mut buf: [u8], mut marks: Vec<Run>, mut open: OpenFile)
+    needs { std.os.Libc } fails { Fault }
+{
+    let b = from
+    while b < to {
+        let g = b / im.plan.geo.bpg
+        let end = min(to, im.plan.geo.start(g) + im.plan.geo.size(g))
+        im.render_group(g, b, end, from, mut buf, mut marks, mut open)?
+        b = end
+    }
+}
+
+/// Renders blocks `[from, to)` of group `g`; `buf` starts at block `b0`.
+priv fn Image.render_group(
+    im: Image, g: u64, from: u64, to: u64, b0: u64, mut buf: [u8], mut marks: Vec<Run>, mut open: OpenFile,
+) needs { std.os.Libc } fails { Fault } {
+    let geo = im.plan.geo
+    let start = geo.start(g)
+    let bitmap = geo.block_bitmap(g)
+    let table = bitmap + 2
+    let data = table + geo.itb
+    for x in from..max(from, min(to, data)) {
+        let at = (x - b0) * BS
+        if x < bitmap {
+            if x == start {
+                let boot: u64 = if g == 0 { 1024 } else { 0 } // after the boot record
+                im.sb.write(g.to_u16(), mut buf[at + boot..at + boot + 1024])
+                mark(mut marks, at + boot, 1024)
+            } else {
+                let k = (x - start - 1) * BS
+                let _ = std.slice.copy_bytes(mut buf[at..at + BS], im.gdt.view_range(k, k + BS))
+                mark(mut marks, at, BS)
+            }
+        } else if x == bitmap {
+            im.block_bitmap(g, mut buf[at..at + BS])
+            mark(mut marks, at, BS)
+        } else if x == bitmap + 1 {
+            set_bits(mut buf[at..at + BS], 0, im.plan.used_inodes[g].to_u64())
+            set_bits(mut buf[at..at + BS], geo.ipg, MAX_PER_GROUP)
+            mark(mut marks, at, BS)
+        } else if (x - table) * IPB < im.plan.used_inodes[g].to_u64() {
+            im.inode_block(g, x - table, mut buf[at..at + BS])
+            mark(mut marks, at, BS)
+        }
+    }
+    let lo = max(from, data)
+    if lo < to {
+        let d0 = im.plan.map.fdi[g] + (lo - data)
+        im.render_data(d0, d0 + (to - lo), (lo - b0) * BS, mut buf, mut marks, mut open)?
+    }
+}
+
+/// First index in `0..n` where `before` stops holding.
+@inline
+priv fn partition(n: u64, before: |u64| -> bool) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if before(mid) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Image.block_bitmap(im: Image, g: u64, mut out: [u8]) {
+    let p = im.plan
+    let overhead = p.geo.overhead(g)
+    set_bits(mut out, 0, overhead)
+    let lo = p.map.fdi[g]
+    let hi = p.map.fdi[g + 1]
+    let i = partition(p.alloc.len()) { k => p.alloc[k].start + p.alloc[k].len <= lo }
+    while i < p.alloc.len() && p.alloc[i].start < hi {
+        let r = p.alloc[i]
+        set_bits(mut out, overhead + (max(r.start, lo) - lo), overhead + (min(r.start + r.len, hi) - lo))
+        i += 1
+    }
+    set_bits(mut out, p.geo.size(g), MAX_PER_GROUP)
+}
+
+/// Inode-table block `k` of group `g`.
+priv fn Image.inode_block(im: Image, g: u64, k: u64, mut out: [u8]) {
+    let used = im.plan.used_inodes[g].to_u64()
+    for j in k * IPB..min(k * IPB + IPB, used) {
+        let id = im.plan.slots[im.plan.slot_base[g] + j]
+        if id == NONE { continue }
+        let at = (j - k * IPB) * INODE_SIZE
+        im.write_inode(id, mut out[at..at + INODE_SIZE])
+    }
+}
+
+/// Writes the inode of node `id` into the zeroed `out`.
+priv fn Image.write_inode(im: Image, id: u32, mut out: [u8]) {
+    let i = id.to_u64()
+    let node = im.tree.nodes[i]
+    let nb = im.plan.nb[i]
+    let ino = Inode {
+        mode: node.kind.mode_bits() | node.meta.perm, uid: node.meta.uid, gid: node.meta.gid,
+        time: im.inode_time(id, node.meta.mtime), links: im.plan.nlink[i].to_u16(),
+        blocks512: (nb * (BS / 512)).to_u32(),
+    }
+    match node.kind {
+        .Reg { size, .. } => {
+            ino.size = size
+            ino.regular = true
+            im.plan.iblock(id, mut out, 40)
+        },
+        .Dir => {
+            ino.size = im.plan.dir_blocks[i].to_u64() * BS
+            im.plan.iblock(id, mut out, 40)
+        },
+        .Symlink { target } => {
+            ino.size = target.len.to_u64()
+            if nb == 0 {
+                // a fast symlink: the target takes the place of the block numbers
+                let _ = std.slice.copy_bytes(mut out[40..40 + ino.size], im.tree.text(target))
+            } else {
+                im.plan.iblock(id, mut out, 40)
+            }
+        },
+        .Chr { major, minor } | .Blk { major, minor } => {
+            let (b0, b1) = encode_dev(major, minor)
+            put32(mut out, 40, b0)
+            put32(mut out, 44, b1)
+        },
+        .Fifo | .Sock => {},
+    }
+    ino.write(mut out)
+}
+
+/// Renders data indices `[d0, d1)`, a contiguous run of blocks, at `buf[base..]`. Free blocks stay
+/// zero.
+priv fn Image.render_data(
+    im: Image, d0: u64, d1: u64, base: u64, mut buf: [u8], mut marks: Vec<Run>, mut open: OpenFile,
+) needs { std.os.Libc } fails { Fault } {
+    let ex = im.plan.extents.view_of()
+    let i = partition(ex.len) { k => ex[k].start + ex[k].len.to_u64() <= d0 }
+    while i < ex.len && ex[i].start < d1 {
+        let e = ex[i]
+        let from = max(d0, e.start)
+        let to = min(d1, e.start + e.len.to_u64())
+        let at = base + (from - d0) * BS
+        let len = (to - from) * BS
+        let block = e.lstart.to_u64() + (from - e.start)
+        if e.level > 0 {
+            im.indirect(i, mut buf[at..at + len])
+            mark(mut marks, at, len)
+        } else {
+            match im.tree.nodes[e.node.to_u64()].kind {
+                .Reg { size, data } => {
+                    // only the ranges actually read are marked: zero holes of the source stay holes
+                    // in a sparse output
+                    let n = min(len, size - block * BS)
+                    im.file_data(e.node, size, data, block * BS, at, mut buf[at..at + n], mut marks, mut open)?
+                },
+                .Dir => {
+                    for k in 0..to - from { im.dir_block(e.node, block + k, mut buf[at + k * BS..at + k * BS + BS]) }
+                    mark(mut marks, at, len)
+                },
+                .Symlink { target } => {
+                    let _ = std.slice.copy_bytes(mut buf[at..at + target.len.to_u64()], im.tree.text(target))
+                    mark(mut marks, at, len)
+                },
+                _ => {},
+            }
+        }
+        i += 1
+    }
+}
+
+/// The indirect block at extent `ei`: the numbers of the blocks one level below it, which follow it
+/// in the layout sequence.
+priv fn Image.indirect(im: Image, ei: u64, mut out: [u8]) {
+    let p = im.plan
+    let e = p.extents[ei]
+    // logical blocks per entry
+    let step: u64 = match e.level { 1 => 1, 2 => PTRS, _ => PTRS * PTRS }
+    let i = ei + 1
+    while i < p.extents.len() {
+        let x = p.extents[i]
+        if x.node != e.node || x.level >= e.level { return }
+        if x.level + 1 == e.level {
+            let slot = (x.lstart - e.lstart).to_u64() / step
+            let k: u64 = 0
+            while k < x.len.to_u64() {
+                // block numbers are consecutive within a group
+                let g = p.map.group_of(x.start + k)
+                let n = min(x.len.to_u64() - k, p.map.fdi[g + 1] - (x.start + k))
+                let first = p.map.fdb[g] + (x.start + k - p.map.fdi[g])
+                for j in 0..n { put32(mut out, (slot + k + j) * 4, (first + j).to_u32()) }
+                k += n
+            }
+        }
+        i += 1
+    }
+}
+
+/// Block `k` of directory `d`.
+priv fn Image.dir_block(im: Image, d: u32, k: u64, mut out: [u8]) {
+    let p = im.plan
+    let first = p.dir_first[d.to_u64()].to_u64() + k
+    let children = im.tree.children(d)
+    let w = DirWriter {}
+    for i in p.starts[first].to_u64()..p.starts[first + 1].to_u64() {
+        if i == 0 {
+            w.push(mut out, p.ino[d.to_u64()], b".", 2)
+        } else if i == 1 {
+            w.push(mut out, p.ino[p.parents[d.to_u64()].to_u64()], b"..", 2)
+        } else {
+            let e = children[i - 2]
+            let c = e.child.to_u64()
+            w.push(mut out, p.ino[c], im.tree.text(e.name), im.tree.nodes[c].kind.file_type())
+        }
+    }
+    w.finish(mut out)
+}
+
+/// Marks the blocks that hold bytes `[from, to)` of file data placed at `at`.
+@inline
+priv fn mark_blocks(mut marks: Vec<Run>, at: u64, from: u64, to: u64) {
+    let start = from / BS * BS
+    mark(mut marks, at + start, div_ceil(to, BS) * BS - start)
+}
+
+/// Reads the bytes from `off` on of regular file `id` into `out`, which is at `at` in the chunk.
+priv fn Image.file_data(
+    im: Image, id: u32, size: u64, data: Data, off: u64, at: u64, mut out: [u8], mut marks: Vec<Run>,
+    mut open: OpenFile,
+) needs { std.os.Libc } fails { Fault } {
+    let t = im.tree
+    let len = out.len
+    match data {
+        .Zero => {},
+        .Host { dir, name } => {
+            if open.node != id { im.open_host(id, size, dir, name, mut open)? }
+            mark_blocks(mut marks, at, 0, len)
+            let n = try { read_at(open.fd, mut out, off)? } catch {
+                std.os.Errno { code } => fail io_fault(show(t.host_path(dir, name)), code),
+            }
+            if n < len { fail fatal("${show(t.host_path(dir, name))}: file shrank since it was scanned") }
+        },
+        .Source { src, first, count } => {
+            let regions = t.regions.view_of()[first..first + count.to_u64()]
+            let s = src.to_u64()
+            let i = partition(regions.len) { k => regions[k].off + regions[k].len <= off }
+            while i < regions.len && regions[i].off < off + len {
+                let g = regions[i]
+                let from = max(g.off, off)
+                let to = min(g.off + g.len, off + len)
+                let n = try {
+                    read_at(t.sources[s].fd, mut out[from - off..to - off], g.src_off + (from - g.off))?
+                } catch { std.os.Errno { code } => fail io_fault(t.sources[s].name, code) }
+                if n < to - from { fail fatal("${t.sources[s].name}: unexpected end of file") }
+                mark_blocks(mut marks, at, from - off, to - off)
+                i += 1
+            }
+        },
+    }
+}
+
+/// Opens a host file in `open`, checking that it is still as it was scanned.
+priv fn Image.open_host(im: Image, id: u32, size: u64, dir: u32, name: Text, mut open: OpenFile)
+    needs { std.os.Libc } fails { Fault }
+{
+    close_fd(open.fd)
+    open = OpenFile { node: NONE, fd: -1 }
+    let path = im.tree.host_path(dir, name)
+    let st = try {
+        open.fd = open_fd(path, std.os.O_RDONLY, 0)?
+        stat_fd(open.fd)?
+    } catch { std.os.Errno { code } => fail io_fault(show(path), code) }
+    if st.kind != S_IFREG || st.size != size {
+        fail fatal("${show(path)}: file changed since it was scanned (size $size -> ${st.size})")
+    }
+    open.node = id
+}

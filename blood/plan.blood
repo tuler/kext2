@@ -1,0 +1,428 @@
+/// The plan phase (SPEC §3, §7, §8.10, §9): limits, lost+found, sizing, geometry and the
+/// deterministic allocation of every inode and block.
+namespace kext2
+
+pub const LINK_MAX: u32 = 32000
+pub const MAX_ID: u32 = 4_294_967_294
+pub const MAX_MAJOR: u32 = 4095
+pub const MAX_MINOR: u32 = 1_048_575
+/// Data blocks of the generated lost+found (16 KiB, as mke2fs makes it).
+pub const LOST_FOUND_BLOCKS: u64 = 4
+/// `--free-space` bytes per extra free inode.
+pub const BYTES_PER_FREE_INODE: u64 = 16384
+
+/// A run of data indices `[start, start+len)`.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    start: u64
+    len: u64
+}
+
+/// Where everything goes. The per-node vectors are indexed by node, the per-group ones by group.
+pub struct Plan {
+    geo: Geometry
+    map: DataMap
+    large_file: bool
+    /// Inode numbers (0 = not in the image).
+    ino: Vec<u32>
+    parents: Vec<u32>
+    nlink: Vec<u32>
+    /// Blocks, data and indirect.
+    nb: Vec<u64>
+    /// Index of a node's first extent (`NONE` without blocks); a node's extents are consecutive,
+    /// and `i_block` follows from them ([[Plan.iblock]]).
+    first_extent: Vec<u32>
+    /// Data blocks of a directory.
+    dir_blocks: Vec<u32>
+    /// Where a directory's packed blocks start in `starts`.
+    dir_first: Vec<u32>
+    /// Per directory block, its first entry (`.` = 0, `..` = 1, children from 2), then where the
+    /// directory's last block ends. Block k holds the entries `[starts[k], starts[k+1])`.
+    starts: Vec<u32>
+    /// Layout of all blocks, sorted by data index.
+    extents: Vec<Extent>
+    /// Allocated data indices.
+    alloc: Vec<Run>
+    /// Used inode slots of a group (a prefix), its directories and its free blocks.
+    used_inodes: Vec<u32>
+    used_dirs: Vec<u32>
+    free_blocks: Vec<u64>
+    /// Nodes by inode slot: group g's slots start at `slot_base[g]`.
+    slot_base: Vec<u64>
+    slots: Vec<u32>
+    total_blocks_used: u64
+}
+
+/// Writes `i_block` of node `id` (R-FMT-13) at `b[at..]`: the first 12 data blocks, then the
+/// single, double and triple indirect blocks.
+pub fn Plan.iblock(p: Plan, id: u32, mut b: [u8], at: u64) {
+    let first = p.first_extent[id.to_u64()]
+    if first == NONE { return }
+    let i = first.to_u64()
+    while i < p.extents.len() && p.extents[i].node == id {
+        let e = p.extents[i]
+        let ls = e.lstart.to_u64()
+        let slot: u64 = match e.level {
+            0 => {
+                for l in ls..max(ls, min(ls + e.len.to_u64(), 12)) {
+                    put32(mut b, at + 4 * l, p.map.block(e.start + (l - ls)).to_u32())
+                }
+                15
+            },
+            1 => if ls == SINGLE { 12 } else { 15 },
+            2 => if ls == DOUBLE { 13 } else { 15 },
+            _ => 14,
+        }
+        if slot < 15 { put32(mut b, at + 4 * slot, p.map.block(e.start).to_u32()) }
+        i += 1
+    }
+}
+
+/// Path of a node for messages.
+priv fn path_of(t: Tree, parents: [u32], id: u32) -> str {
+    let comps = Vec.new<Vec<u8>>()
+    let cur = id
+    while cur != ROOT && parents[cur.to_u64()] != NONE && comps.len() < 10000 {
+        let p = parents[cur.to_u64()]
+        for e in t.children(p) {
+            if e.child == cur {
+                comps.push(t.text(e.name).to_vec())
+                break
+            }
+        }
+        cur = p
+    }
+    let out = Vec.new<u8>()
+    while comps.try_pop() is .Some(c) {
+        out.push('/')
+        out.push_bytes(c)
+    }
+    if out.len() == 0 { out.push('/') }
+    show(out)
+}
+
+priv fn valid_name(name: [u8]) -> bool {
+    name.len > 0 && name.len <= 255 && std.bytes.find_byte2(name, 0, name.len, '/', 0) == name.len
+        && !std.bytes.eq(name, b".") && !std.bytes.eq(name, b"..")
+}
+
+/// What the traversal finds out about the nodes.
+struct Reach {
+    /// A node is in the image if its link count is not 0.
+    nlink: Vec<u32>
+    parents: Vec<u32>
+    /// Directories in traversal order.
+    dirs: Vec<u32>
+}
+
+/// Walks the tree from the root: parents, link counts and the limits that depend on them.
+priv fn traverse(t: Tree) -> Reach fails { Fault } {
+    let n = t.nodes.len()
+    let parents = Vec.filled<u32>(n, NONE)
+    let nlink = Vec.filled<u32>(n, 0)
+    let dirs = Vec.new<u32>()
+    parents[0] = ROOT
+    let stack: Vec<u32> = [ROOT]
+    while stack.try_pop() is .Some(d) {
+        dirs.push(d)
+        let subdirs: u32 = 0
+        for e in t.children(d) {
+            if !valid_name(t.text(e.name)) {
+                fail fatal("invalid file name '${show(t.text(e.name))}' in ${path_of(t, parents, d)} (names must be 1-255 bytes without '/' or NUL)")
+            }
+            let c = e.child.to_u64()
+            if parents[c] == NONE { parents[c] = d }
+            if t.nodes[c].is_dir() {
+                subdirs += 1
+                stack.push(e.child)
+            } else {
+                nlink[c] += 1
+                if nlink[c] > LINK_MAX {
+                    fail fatal("too many hard links to ${path_of(t, parents, e.child)} (max $LINK_MAX)")
+                }
+            }
+        }
+        if 2 + subdirs > LINK_MAX {
+            fail fatal("too many subdirectories in ${path_of(t, parents, d)} (max ${LINK_MAX - 2})")
+        }
+        nlink[d.to_u64()] = 2 + subdirs
+    }
+    Reach { nlink: move nlink, parents: move parents, dirs: move dirs }
+}
+
+/// Checks a node's own limits. Returns whether it needs the `large_file` feature.
+priv fn check_node(t: Tree, parents: [u32], id: u32) -> bool fails { Fault } {
+    let node = t.nodes[id.to_u64()]
+    if node.meta.uid > MAX_ID || node.meta.gid > MAX_ID {
+        fail fatal("${path_of(t, parents, id)}: uid/gid out of range (max $MAX_ID)")
+    }
+    match node.kind {
+        .Symlink { target } => {
+            if target.len == 0 || target.len >= BS {
+                fail fatal("${path_of(t, parents, id)}: symlink target length ${target.len} not in 1..${BS - 1}")
+            }
+            false
+        },
+        .Chr { major, minor } | .Blk { major, minor } => {
+            if major > MAX_MAJOR || minor > MAX_MINOR {
+                fail fatal("${path_of(t, parents, id)}: device number $major:$minor out of range")
+            }
+            false
+        },
+        .Reg { size, .. } => {
+            if size > MAX_FILE_SIZE {
+                fail fatal("${path_of(t, parents, id)}: file too large ($size bytes, max $MAX_FILE_SIZE with $BS-byte blocks)")
+            }
+            size > 0x7FFF_FFFF
+        },
+        _ => false,
+    }
+}
+
+/// Data blocks of node `id`, indirect blocks not included.
+priv fn data_blocks_of(t: Tree, id: u32, dir_blocks: [u32]) -> u64 {
+    match t.nodes[id.to_u64()].kind {
+        .Reg { size, .. } => div_ceil(size, BS),
+        .Dir => dir_blocks[id.to_u64()].to_u64(),
+        .Symlink { target } => if target.len > 59 { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// Packs `.`, `..` and the children of `d` into blocks (R-DIRENT-4), appending the first entry of
+/// each block to `starts`, then the end. Empty blocks follow if there are fewer than `at_least`.
+/// Returns the number of blocks.
+pub fn pack_dir(t: Tree, d: u32, at_least: u64, mut starts: Vec<u32>) -> u64 {
+    let children = t.children(d)
+    starts.push(0)
+    let blocks: u64 = 1
+    let used = rec_len(1) + rec_len(2)
+    for i in 0..children.len {
+        let r = rec_len(children[i].name.len.to_u64())
+        if used + r > BS {
+            starts.push((i + 2).to_u32())
+            blocks += 1
+            used = 0
+        }
+        used += r
+    }
+    let end = (children.len + 2).to_u32()
+    while blocks < at_least {
+        starts.push(end)
+        blocks += 1
+    }
+    starts.push(end)
+    blocks
+}
+
+/// The generated lost+found (R-RES-1), or `NONE` if an input replaced it.
+priv fn find_lost_found(t: Tree) -> u32 {
+    for e in t.children(ROOT) {
+        if std.bytes.eq(t.text(e.name), b"lost+found") {
+            return if t.nodes[e.child.to_u64()].generated { e.child } else { NONE }
+        }
+    }
+    NONE
+}
+
+/// Runs the plan phase on a sorted tree, leaving `free_space` bytes free.
+pub fn make_plan(t: Tree, free_space: u64) -> Plan fails { Fault } {
+    let n = t.nodes.len()
+    let lost_found = find_lost_found(t)
+    let r = traverse(t)?
+    let large_file = false
+    for id in 0..n {
+        if r.nlink[id] != 0 && check_node(t, r.parents, id.to_u32())? { large_file = true }
+    }
+
+    // directory packing; lost+found gets at least LOST_FOUND_BLOCKS
+    let starts = Vec.new<u32>()
+    let dir_blocks = Vec.filled<u32>(n, 0)
+    let dir_first = Vec.filled<u32>(n, NONE)
+    for i in 0..r.dirs.len() {
+        let d = r.dirs[i]
+        dir_first[d.to_u64()] = starts.len().to_u32()
+        let blocks = pack_dir(t, d, if d == lost_found { LOST_FOUND_BLOCKS } else { 1 }, mut starts)
+        if blocks * BS > 0x1_0000_0000 - BS { fail fatal("directory ${path_of(t, r.parents, d)} too large") }
+        dir_blocks[d.to_u64()] = blocks.to_u32()
+    }
+
+    // blocks per node, inode count and size (R-SIZE-1..4)
+    let nb = Vec.filled<u64>(n, 0)
+    let dsum: u64 = 0
+    let used: u64 = 0
+    for id in 0..n {
+        if r.nlink[id] != 0 {
+            let blocks = data_blocks_of(t, id.to_u32(), dir_blocks)
+            nb[id] = blocks + dense_indirect(blocks)
+            dsum += nb[id]
+            used += 1
+        }
+    }
+    // the root has one of the 10 reserved inodes
+    let inodes = 10 + (used - 1) + div_ceil(free_space, BYTES_PER_FREE_INODE)
+    if inodes > MAX_BLOCKS { fail fatal("too many inodes ($inodes)") }
+    let blocks = size_for(dsum, div_ceil(free_space, BS), inodes)?
+    let geo = match geometry(blocks, inodes) {
+        .Valid { geo: found } => found,
+        .Invalid { .. } => fail fatal("no valid geometry (too many inodes)"),
+    }
+    if geo.inodes_count() > MAX_BLOCKS { fail fatal("too many inodes") }
+
+    let a = Alloc {
+        geo, map: DataMap.new(geo), cursor: 0, rem: dsum,
+        next: Vec.filled(geo.groups, 0), used_dirs: Vec.filled(geo.groups, 0), ino: Vec.filled(n, 0),
+        first_extent: Vec.filled(n, NONE), extents: Vec.new(), alloc: Vec.new(),
+    }
+    a.run(t, nb, dir_blocks, lost_found)
+
+    let slot_base = Vec.with_capacity<u64>(geo.groups)
+    let total: u64 = 0
+    for g in 0..geo.groups {
+        slot_base.push(total)
+        total += a.next[g].to_u64()
+    }
+    let slots = Vec.filled<u32>(total, NONE)
+    for id in 0..n {
+        if a.ino[id] != 0 {
+            let i = a.ino[id].to_u64() - 1
+            slots[slot_base[i / geo.ipg] + i % geo.ipg] = id.to_u32()
+        }
+    }
+    let free_blocks = count_free(geo, a.map, a.alloc)
+    let Reach { nlink, parents, .. } = move r
+    let Alloc { map, next, used_dirs, ino, first_extent, extents, alloc, .. } = move a
+    Plan {
+        geo, map: move map, large_file, ino: move ino, parents: move parents, nlink: move nlink, nb: move nb,
+        first_extent: move first_extent, dir_blocks: move dir_blocks, dir_first: move dir_first,
+        starts: move starts, extents: move extents, alloc: move alloc, used_inodes: move next,
+        used_dirs: move used_dirs, free_blocks: move free_blocks, slot_base: move slot_base,
+        slots: move slots, total_blocks_used: dsum,
+    }
+}
+
+/// Free blocks of each group.
+priv fn count_free(geo: Geometry, map: DataMap, alloc: [Run]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(geo.groups)
+    let i: u64 = 0
+    for g in 0..geo.groups {
+        let lo = map.fdi[g]
+        let hi = map.fdi[g + 1]
+        while i < alloc.len && alloc[i].start + alloc[i].len <= lo { i += 1 }
+        let used: u64 = 0
+        let j = i
+        while j < alloc.len && alloc[j].start < hi {
+            used += min(alloc[j].start + alloc[j].len, hi) - max(alloc[j].start, lo)
+            j += 1
+        }
+        out.push(hi - lo - used)
+    }
+    out
+}
+
+/// Allocation state (R-ALLOC).
+struct Alloc {
+    geo: Geometry
+    map: DataMap
+    /// Next data index, and how many blocks are still to be placed.
+    cursor: u64
+    rem: u64
+    /// Per group: used inode slots.
+    next: Vec<u32>
+    used_dirs: Vec<u32>
+    ino: Vec<u32>
+    first_extent: Vec<u32>
+    extents: Vec<Extent>
+    alloc: Vec<Run>
+}
+
+/// A directory whose subdirectories are being placed.
+@derive(Copy)
+struct Frame {
+    dir: u32
+    /// Position in the directory's children.
+    at: u32
+}
+
+priv fn Alloc.run(mut a: Alloc, t: Tree, nb: [u64], dir_blocks: [u32], lost_found: u32) {
+    a.next[0] = 10
+    a.ino[0] = 2
+    a.used_dirs[0] = 1
+    a.assign_blocks(t, ROOT, nb, dir_blocks)
+    if lost_found != NONE {
+        a.place(t, lost_found, 0, nb, dir_blocks)
+        a.descend(t, lost_found, nb, dir_blocks)
+    }
+    // Top-level directories are spread over the groups.
+    a.place_files(t, ROOT, nb, dir_blocks)
+    let top = t.children(ROOT)
+    let count: u64 = 0
+    for e in top {
+        if e.child != lost_found && t.nodes[e.child.to_u64()].is_dir() { count += 1 }
+    }
+    let k: u64 = 0
+    for e in top {
+        if e.child == lost_found || !t.nodes[e.child.to_u64()].is_dir() { continue }
+        let target = a.map.fdi[k * a.geo.groups / count]
+        a.cursor = max(a.cursor, min(target, a.geo.capacity - a.rem))
+        k += 1
+        a.place(t, e.child, a.map.group_of(a.cursor), nb, dir_blocks)
+        a.descend(t, e.child, nb, dir_blocks)
+    }
+}
+
+/// Places everything below directory `d`: its files, then each subdirectory with all it holds
+/// (R-ALLOC-3).
+priv fn Alloc.descend(mut a: Alloc, t: Tree, d: u32, nb: [u64], dir_blocks: [u32]) {
+    a.place_files(t, d, nb, dir_blocks)
+    let stack: Vec<Frame> = [Frame { dir: d, at: 0 }]
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let children = t.children(stack[top].dir)
+        let i = stack[top].at.to_u64()
+        while i < children.len && !t.nodes[children[i].child.to_u64()].is_dir() { i += 1 }
+        if i == children.len {
+            stack.truncate(top)
+            continue
+        }
+        stack[top].at = (i + 1).to_u32()
+        let c = children[i].child
+        a.place(t, c, a.map.group_of(a.cursor), nb, dir_blocks)
+        a.place_files(t, c, nb, dir_blocks)
+        stack.push(Frame { dir: c, at: 0 })
+    }
+}
+
+/// Places the children of `d` that are not directories.
+priv fn Alloc.place_files(mut a: Alloc, t: Tree, d: u32, nb: [u64], dir_blocks: [u32]) {
+    for e in t.children(d) {
+        if !t.nodes[e.child.to_u64()].is_dir() { a.place(t, e.child, a.map.group_of(a.cursor), nb, dir_blocks) }
+    }
+}
+
+/// Gives node `x` an inode, in group `g0` or the next one with a free slot, and its blocks.
+priv fn Alloc.place(mut a: Alloc, t: Tree, x: u32, g0: u64, nb: [u64], dir_blocks: [u32]) {
+    let i = x.to_u64()
+    if a.ino[i] != 0 { return }
+    let g = g0
+    while a.next[g] >= a.geo.ipg { g = (g + 1) % a.geo.groups }
+    a.ino[i] = (g * a.geo.ipg + a.next[g].to_u64() + 1).to_u32()
+    a.next[g] += 1
+    if t.nodes[i].is_dir() { a.used_dirs[g] += 1 }
+    a.assign_blocks(t, x, nb, dir_blocks)
+}
+
+priv fn Alloc.assign_blocks(mut a: Alloc, t: Tree, x: u32, nb: [u64], dir_blocks: [u32]) {
+    let blocks = nb[x.to_u64()]
+    if blocks == 0 { return }
+    a.first_extent[x.to_u64()] = a.extents.len().to_u32()
+    push_extents(x, data_blocks_of(t, x, dir_blocks), a.cursor, mut a.extents)
+    let last = a.alloc.len()
+    if last > 0 && a.alloc[last - 1].start + a.alloc[last - 1].len == a.cursor {
+        a.alloc[last - 1].len += blocks
+    } else {
+        a.alloc.push(Run { start: a.cursor, len: blocks })
+    }
+    a.cursor += blocks
+    a.rem -= blocks
+}
