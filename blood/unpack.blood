@@ -75,14 +75,17 @@ pub fn Outlet.flush(mut o: Outlet) fails { Stopped } {
 }
 
 /// Decompresses all of `fd` (whose first bytes `head` are already read) into `ch`, then closes it.
-pub fn pump(c: Compression, fd: i32, head: [u8], ch: std.sync.Channel<Piece>) needs { std.os.Libc } {
+/// `threads` is for xz.
+pub fn pump(c: Compression, fd: i32, head: [u8], threads: u64, ch: std.sync.Channel<Piece>)
+    needs { std.os.Libc, std.tasks.Tasks }
+{
     let out = Outlet { ch, buf: [] }
     try {
         let feed = Feed.new(fd, head)
         match c {
             .Gzip => gunzip(move feed, mut out)?,
             .Zstd => unzstd(move feed, mut out)?,
-            .Xz => unxz(move feed, mut out)?,
+            .Xz => unxz(move feed, threads, mut out)?,
             _ => bunzip2(move feed, mut out)?,
         }
         out.flush()?

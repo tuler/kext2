@@ -610,9 +610,10 @@ pub fn add_tar(mut s: Scan, src: [u8], target: u32)
         read_archive(mut s, mut r, direct, target, name)?
         return
     }
+    let threads = thread_count()
     let failure: Option<Fault> = .None
     scope {
-        let decoder = fork { pump(format, fd, magic[..n], ch) }
+        let decoder = fork { pump(format, fd, magic[..n], threads, ch) }
         let r = TarInput { origin: .Pieces, fd, ch, buf: [], at: 0, end: 0, pos: 0 }
         failure = try { read_archive(mut s, mut r, NONE, target, name)?; .None } catch { f => .Some(f) }
         // stops the decoder if the archive ended early

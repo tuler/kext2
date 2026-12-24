@@ -30,7 +30,12 @@ Linux, with inputs and images in a tmpfs and default release builds of both (rus
 | the same as tar.gz | 4.55 s | 3.81 s | 0.84 | 39 MiB | 41 MiB |
 | the same as tar.zst | 2.78 s | 2.45 s | 0.88 | 39 MiB | 36 MiB |
 | 47 MB tar as tar.bz2 | 1.13 s | 1.18 s | 1.05 | 31 MiB | 29 MiB |
-| 359 MB tar as tar.xz | 4.29 s | 6.54 s | 1.52 | 30 MiB | 47 MiB |
+| 189 MB tar as tar.xz, 8 blocks (`xz -T4`) | 1.99 s | 0.83 s | 0.42 | 29 MiB | 144 MiB |
+| 189 MB tar as tar.xz, one block (`xz -T1`) | 2.06 s | 2.81 s | 1.37 | 29 MiB | 35 MiB |
+
+The Blood version decodes the blocks of an xz archive in parallel, which takes memory for each block
+in progress (`KEXT2_THREADS=1` turns it off). Multithreaded `xz`, the default since version 5.6, writes
+such blocks. Blocks over 64 MiB, as from `xz -9`, are decoded one after the other.
 
 Differences of a few percent are within the noise of this machine. The Rust version decompresses xz
 with the C library liblzma and the other formats with `zlib-rs`, `libbz2-rs-sys` and the C library
