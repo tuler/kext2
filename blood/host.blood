@@ -1,0 +1,134 @@
+/// The host system: raw file descriptors, positional reads and writes, and file metadata.
+namespace kext2
+
+pub shareable extern service HostSys {
+    /// `path` is NUL-terminated.
+    fn readlinkat(dir: i32, @ptr path: [u8], mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlinkat"
+}
+
+/// Identity of a file.
+@derive(Copy, Eq, Hash, Show)
+pub struct FileId {
+    dev: u64
+    ino: u64
+}
+
+pub const S_IFMT: u16 = 0xF000
+pub const S_IFSOCK: u16 = 0xC000
+pub const S_IFLNK: u16 = 0xA000
+pub const S_IFREG: u16 = 0x8000
+pub const S_IFBLK: u16 = 0x6000
+pub const S_IFDIR: u16 = 0x4000
+pub const S_IFCHR: u16 = 0x2000
+pub const S_IFIFO: u16 = 0x1000
+
+/// The fields of a `struct stat` that kext2 uses.
+@derive(Copy)
+pub struct HostStat {
+    id: FileId
+    /// `S_IF*` type bits.
+    kind: u16
+    perm: u16
+    nlink: u64
+    uid: u32
+    gid: u32
+    rdev: u64
+    size: u64
+    mtime: i64
+}
+
+pub fn HostStat.of(st: std.sys.CStat) -> HostStat {
+    let at = std.sys.stat_layout()
+    let mode = std.sys.stat_mode(st)
+    HostStat {
+        id: FileId { dev: st.words[0].to_u64() & at.dev_mask, ino: std.sys.stat_ino(st) },
+        kind: mode & S_IFMT,
+        perm: mode & 0xFFF,
+        nlink: (st.words[at.nlink_at].to_u64() >> at.nlink_shift) & at.nlink_mask,
+        uid: std.sys.stat_uid(st),
+        gid: std.sys.stat_gid(st),
+        rdev: st.words[at.rdev_at].to_u64() & at.rdev_mask,
+        size: std.sys.stat_size(st).to_u64(),
+        mtime: st.words[at.mtime_at],
+    }
+}
+
+/// Follows symlinks; `.None` if the path cannot be read.
+pub fn stat_path(path: [u8]) -> Option<HostStat> needs { std.os.Libc } {
+    try { .Some(HostStat.of(std.os.stat_bytes(path)?)) } catch { std.os.Errno { .. } => .None }
+}
+
+pub fn stat_fd(fd: i32) -> HostStat needs { std.os.Libc } fails { std.os.Errno } {
+    let st = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(fd, mut st)?
+    HostStat.of(st)
+}
+
+/// Opens `path` close-on-exec and gives its raw descriptor, which can be shared between threads.
+/// Whoever holds it closes it with [[close_fd]].
+pub fn open_fd(path: [u8], flags: i32, mode: u32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.into_raw(std.os.open_bytes(path, flags | std.os.O_CLOEXEC, mode)?)
+}
+
+pub fn close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 { let _ = try std.os.close(std.os.from_raw(fd)) }
+}
+
+/// Reads up to `buf.len` bytes from the file position; 0 at the end of the input.
+pub fn read_some(fd: i32, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        let r: Option<i64> = try { .Some(std.os.Libc.read(fd, mut buf)?) } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { .None } else { fail std.os.Errno { code } },
+        }
+        if r is .Some(n) { return n.to_u64() }
+    }
+}
+
+/// Reads until `buf` is full or the input ends.
+pub fn read_full(fd: i32, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let got: u64 = 0
+    let len = buf.len
+    while got < len {
+        let n = read_some(fd, mut buf[got..len])?
+        if n == 0 { break }
+        got += n
+    }
+    got
+}
+
+/// Reads at an offset until `buf` is full or the file ends, leaving the file position alone.
+pub fn read_at(fd: i32, mut buf: [u8], off: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let got: u64 = 0
+    let len = buf.len
+    while got < len {
+        let n: i64 = try { std.os.Libc.pread(fd, mut buf[got..len], (off + got).to_i64())? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
+        }
+        if n <= 0 { break }
+        got += n.to_u64()
+    }
+    got
+}
+
+pub fn write_full(fd: i32, buf: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < buf.len {
+        at += try { std.os.Libc.write(fd, buf[at..])?.to_u64() } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else { fail std.os.Errno { code } },
+        }
+    }
+}
+
+pub fn write_at(fd: i32, buf: [u8], off: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let out = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move out) }
+    let at: u64 = 0
+    while at < buf.len { at += out.pwrite_non_append(buf[at..], off + at)? }
+}
+
+/// Appends the rest of the input to `out`.
+pub fn read_to_end(fd: i32, mut out: Vec<u8>) needs { std.os.Libc } fails { std.os.Errno } {
+    let f = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    while out.read_from_fd(f, 65536)? > 0 {}
+}

@@ -1,0 +1,360 @@
+/// The in-memory tree built by the scan phase (SPEC §3, §4).
+///
+/// Nodes, names, directory entries and file regions live in flat arrays that refer to each other by
+/// index, so the write phase can share the whole tree between threads.
+namespace kext2
+
+pub const ROOT: u32 = 0
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// A byte range of `Tree.bytes`.
+@derive(Copy, Eq)
+pub struct Text {
+    at: u64 = 0
+    len: u32 = 0
+}
+
+/// A byte region of a regular file's logical content stored contiguously in a source: logical bytes
+/// `[off, off+len)` are at source offset `src_off`.
+@derive(Copy, Eq, Show)
+pub struct Region {
+    off: u64
+    len: u64
+    src_off: u64
+}
+
+/// Where the data of a regular file is read in the write phase.
+@derive(Copy)
+pub enum Data {
+    /// No backing data: every byte is zero (empty files, device-table files).
+    Zero
+    /// A host file, read again by path: `name` in host directory `dir` (`Tree.host_dirs`).
+    Host { dir: u32, name: Text }
+    /// Regions `Tree.regions[first..first + count]` of a registered source (tar archive or spool).
+    /// Bytes outside them are zero.
+    Source { src: u32, first: u64, count: u32 }
+}
+
+@derive(Copy)
+pub enum Kind {
+    Dir
+    Reg { size: u64, data: Data }
+    Symlink { target: Text }
+    Chr { major: u32, minor: u32 }
+    Blk { major: u32, minor: u32 }
+    Fifo
+    Sock
+}
+
+/// ext2 directory entry file type (R-DIRENT-1).
+pub fn Kind.file_type(k: Kind) -> u8 {
+    match k {
+        .Reg { .. } => 1,
+        .Dir => 2,
+        .Chr { .. } => 3,
+        .Blk { .. } => 4,
+        .Fifo => 5,
+        .Sock => 6,
+        .Symlink { .. } => 7,
+    }
+}
+
+/// Type bits of `i_mode` (R-FMT-10).
+pub fn Kind.mode_bits(k: Kind) -> u16 {
+    match k {
+        .Reg { .. } => 0x8000,
+        .Dir => 0x4000,
+        .Symlink { .. } => 0xA000,
+        .Chr { .. } => 0x2000,
+        .Blk { .. } => 0x6000,
+        .Fifo => 0x1000,
+        .Sock => 0xC000,
+    }
+}
+
+/// File metadata common to every kind of node.
+@derive(Copy)
+pub struct Meta {
+    /// Permission bits (07777).
+    perm: u16
+    uid: u32
+    gid: u32
+    mtime: i64
+}
+
+@derive(Copy)
+pub struct Node {
+    kind: Kind
+    meta: Meta
+    /// Created because a path needed it (R-IN-4).
+    implicit: bool = false
+    /// The generated lost+found (R-RES-1).
+    generated: bool = false
+}
+
+@inline
+pub fn Node.is_dir(n: Node) -> bool { n.kind is .Dir }
+
+/// One name in a directory.
+@derive(Copy)
+pub struct Entry {
+    dir: u32
+    child: u32
+    name: Text
+    /// Next entry of the same hash bucket (scan phase).
+    next: u32
+}
+
+/// A file registered for reading in the write phase: an open descriptor and its name for messages.
+pub struct Source {
+    fd: i32
+    name: str
+}
+
+/// Outcome of inserting an entry (R-IN-3).
+@derive(Copy, Eq, Show)
+pub enum Added {
+    New { id: u32 }
+    Merged { id: u32 }
+    Ignored
+}
+
+pub struct Tree {
+    nodes: Vec<Node>
+    /// Names, symlink targets and host file names.
+    bytes: Vec<u8>
+    /// Directory entries in insertion order, until [[Tree.sort_dirs]] sorts them by directory and
+    /// name.
+    entries: Vec<Entry>
+    /// Hash table over `entries` (scan phase): the first entry of each bucket.
+    buckets: Vec<u32>
+    /// Per node, its first entry in the sorted `entries` (plan and write phases).
+    first_entry: Vec<u32>
+    regions: Vec<Region>
+    sources: Vec<Source>
+    /// Host directories holding [[Data.Host]] files.
+    host_dirs: Vec<Vec<u8>>
+    /// Filesystem time, for implicit directories.
+    t_fs: i64
+}
+
+/// A tree with an implicit root (R-IN-1).
+pub fn Tree.new(t_fs: i64) -> Tree {
+    let nodes = Vec.new<Node>()
+    nodes.push(Node { kind: .Dir, meta: Meta { perm: 0x1ED, uid: 0, gid: 0, mtime: t_fs }, implicit: true })
+    Tree {
+        nodes: move nodes, bytes: Vec.new(), entries: Vec.new(), buckets: Vec.filled(1024, NONE),
+        first_entry: Vec.new(), regions: Vec.new(), sources: Vec.new(), host_dirs: Vec.new(), t_fs,
+    }
+}
+
+@inline
+pub fn Tree.text(t: Tree, x: Text) -> [u8] from { t } { t.bytes.view_range(x.at, x.at + x.len.to_u64()) }
+
+pub fn Tree.store(mut t: Tree, b: [u8]) -> Text {
+    let at = t.bytes.len()
+    t.bytes.push_bytes(b)
+    Text { at, len: b.len.to_u32() }
+}
+
+pub fn Tree.push(mut t: Tree, n: Node) -> u32 {
+    let id = t.nodes.len().to_u32()
+    t.nodes.push(n)
+    id
+}
+
+@inline
+priv fn bucket_of(dir: u32, name: [u8], nbuckets: u64) -> u64 {
+    std.hash.wyhash(name, dir.to_u64()) & (nbuckets - 1)
+}
+
+priv fn grow_buckets(mut t: Tree) {
+    let n = t.buckets.len() * 4
+    t.buckets = Vec.filled(n, NONE)
+    for i in 0..t.entries.len() {
+        let e = t.entries[i]
+        let b = bucket_of(e.dir, t.text(e.name), n)
+        t.entries[i].next = t.buckets[b]
+        t.buckets[b] = i.to_u32()
+    }
+}
+
+/// Child `name` of directory `dir` (scan phase), or `NONE`.
+pub fn Tree.child(t: Tree, dir: u32, name: [u8]) -> u32 {
+    let i = t.buckets[bucket_of(dir, name, t.buckets.len())]
+    while i != NONE {
+        let e = t.entries[i.to_u64()]
+        if e.dir == dir && std.bytes.eq(t.text(e.name), name) { return e.child }
+        i = e.next
+    }
+    NONE
+}
+
+/// Looks up `comps` from `start` without following symlinks: a node, or `NONE`.
+pub fn Tree.lookup(t: Tree, start: u32, path: [u8], comps: [Span]) -> u32 {
+    let cur = start
+    for i in 0..comps.len {
+        cur = t.child(cur, comps[i].of(path))
+        if cur == NONE { return NONE }
+    }
+    cur
+}
+
+/// Inserts a child link, without checks.
+pub fn Tree.link_child(mut t: Tree, dir: u32, name: [u8], id: u32) {
+    if t.entries.len() >= t.buckets.len() { grow_buckets(mut t) }
+    let b = bucket_of(dir, name, t.buckets.len())
+    let text = t.store(name)
+    let i = t.entries.len().to_u32()
+    t.entries.push(Entry { dir, child: id, name: text, next: t.buckets[b] })
+    t.buckets[b] = i
+}
+
+/// Walks (and creates as implicit directories) the components `comps` of `path` from `start`
+/// (R-IN-2, R-IN-3 step 1). `what` names the path being added, for errors.
+pub fn Tree.ensure_dirs(mut t: Tree, start: u32, path: [u8], comps: [Span], what: [u8]) -> u32 fails { Fault } {
+    let cur = start
+    for i in 0..comps.len {
+        let c = comps[i].of(path)
+        let id = t.child(cur, c)
+        if id == NONE {
+            let meta = Meta { perm: 0x1ED, uid: 0, gid: 0, mtime: t.t_fs }
+            id = t.push(Node { kind: .Dir, meta, implicit: true })
+            t.link_child(cur, c, id)
+        } else if !t.nodes[id.to_u64()].is_dir() {
+            fail fatal("cannot add '${show(what)}': '${show(c)}' is not a directory")
+        }
+        cur = id
+    }
+    cur
+}
+
+/// Applies a directory entry's metadata to an existing directory (R-IN-3 step 3), if it is
+/// implicit so far.
+pub fn Tree.merge_meta(mut t: Tree, existing: u32, meta: Meta) {
+    let i = existing.to_u64()
+    if !t.nodes[i].implicit { return }
+    let mtime = if existing == ROOT { t.nodes[i].meta.mtime } else { meta.mtime }
+    t.nodes[i].meta = Meta { mtime, ..meta }
+    t.nodes[i].implicit = false
+}
+
+/// Inserts `node` as `name` in `parent` (R-IN-3 steps 2-4).
+pub fn Tree.add_entry(mut t: Tree, parent: u32, name: [u8], node: Node) -> Added needs { std.sys.Stdio } {
+    let ex = t.child(parent, name)
+    if ex == NONE {
+        let id = t.push(node)
+        t.link_child(parent, name, id)
+        return .New { id }
+    }
+    if t.nodes[ex.to_u64()].is_dir() && node.is_dir() {
+        t.merge_meta(ex, node.meta)
+        return .Merged { id: ex }
+    }
+    warn("ignoring duplicate entry ${show(name)}")
+    .Ignored
+}
+
+/// Adds another name for the existing non-directory `target`.
+pub fn Tree.add_link(mut t: Tree, parent: u32, name: [u8], target: u32) -> Added needs { std.sys.Stdio } {
+    if t.child(parent, name) == NONE {
+        t.link_child(parent, name, target)
+        return .New { id: target }
+    }
+    warn("ignoring duplicate entry ${show(name)}")
+    .Ignored
+}
+
+/// Ends the scan phase: sorts the entries by directory, then by name (R-MODEL-3).
+pub fn Tree.sort_dirs(mut t: Tree) {
+    let n = t.nodes.len()
+    let first = Vec.filled<u32>(n + 1, 0)
+    for i in 0..t.entries.len() { first[t.entries[i].dir.to_u64() + 1] += 1 }
+    for i in 0..n { first[i + 1] += first[i] }
+    let sorted = t.entries.clone()
+    let at = first.clone()
+    for i in 0..t.entries.len() {
+        let d = t.entries[i].dir.to_u64()
+        sorted[at[d].to_u64()] = t.entries[i]
+        at[d] += 1
+    }
+    let bytes = t.bytes.view_of()
+    for d in 0..n {
+        let from = first[d].to_u64()
+        let to = first[d + 1].to_u64()
+        // host directories are scanned in name order, so most lists are sorted already
+        let in_order = for i in (from + 1)..max(from + 1, to) {
+            if cmp_entries(bytes, sorted[i - 1], sorted[i]) is .Greater { break false }
+        } else { true }
+        if !in_order {
+            std.slice.sort_unstable_by(mut sorted.slice_mut(from, to)) { a, b => cmp_entries(bytes, a, b) }
+        }
+    }
+    t.entries = move sorted
+    t.first_entry = move first
+    t.buckets = Vec.new()
+}
+
+@inline
+priv fn cmp_entries(bytes: [u8], a: Entry, b: Entry) -> Ordering {
+    std.bytes.cmp(bytes[a.name.at..a.name.at + a.name.len.to_u64()], bytes[b.name.at..b.name.at + b.name.len.to_u64()])
+}
+
+/// Sorted children of a directory (after [[Tree.sort_dirs]]).
+@inline
+pub fn Tree.children(t: Tree, dir: u32) -> [Entry] from { t } {
+    let d = dir.to_u64()
+    t.entries.view_of()[t.first_entry[d].to_u64()..t.first_entry[d + 1].to_u64()]
+}
+
+/// Host path of file `name` in host directory `dir`.
+pub fn Tree.host_path(t: Tree, dir: u32, name: Text) -> Vec<u8> {
+    join_path(t.host_dirs[dir.to_u64()], t.text(name))
+}
+
+pub fn join_path(dir: [u8], name: [u8]) -> Vec<u8> {
+    let p = Vec.with_capacity<u8>(dir.len + name.len + 1)
+    p.push_bytes(dir)
+    if dir.len > 0 && dir[dir.len - 1] != '/' { p.push('/') }
+    p.push_bytes(name)
+    p
+}
+
+/// A byte range `[from, to)` of a path, usually one component.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    from: u64
+    to: u64
+}
+
+@inline
+pub fn Span.of(s: Span, path: [u8]) -> [u8] from { path } { path[s.from..s.to] }
+
+/// Splits `path` into components, dropping empty and `.` ones, and tells whether it has a `..`
+/// component (which is dropped too).
+pub fn components(path: [u8]) -> (Vec<Span>, bool) {
+    let out = Vec.new<Span>()
+    let dotdot = false
+    let from: u64 = 0
+    while from <= path.len {
+        let to = std.bytes.find_byte(path, from, path.len, '/')
+        let c = path[from..to]
+        if std.bytes.eq(c, b"..") {
+            dotdot = true
+        } else if c.len > 0 && !std.bytes.eq(c, b".") {
+            out.push(Span { from, to })
+        }
+        from = to + 1
+    }
+    (move out, dotdot)
+}
+
+/// The first `n` components of `path`, joined by `/`.
+pub fn join_components(path: [u8], comps: [Span], n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..n {
+        if i > 0 { out.push('/') }
+        out.push_bytes(comps[i].of(path))
+    }
+    out
+}

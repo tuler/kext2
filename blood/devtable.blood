@@ -1,0 +1,175 @@
+/// Device tables (`-D`, SPEC §5.3).
+namespace kext2
+
+/// One parsed device-table line.
+@derive(Eq, Show)
+pub struct DevLine {
+    name: Vec<u8>
+    typ: u8
+    mode: u16
+    uid: u32
+    gid: u32
+    major: u32
+    minor: u32
+    start: u64
+    inc: u64
+    count: u64
+}
+
+/// Parse result for one line.
+@derive(Eq, Show)
+pub enum Parsed {
+    Skip
+    Bad { why: str }
+    Line { line: DevLine }
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_octal(c: u8) -> bool { c >= '0' && c <= '7' }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13 && c != 11) }
+
+/// Parses one line (R-DT-1, R-DT-2).
+pub fn parse_devline(line: [u8], lineno: u64) -> Parsed {
+    let toks: Vec<Span> = []
+    let i: u64 = 0
+    while i < line.len {
+        let from = i
+        while i < line.len && !is_space(line[i]) { i += 1 }
+        if i > from { toks.push(Span { from, to: i }) }
+        i += 1
+    }
+    if toks.len() == 0 || line[toks[0].from] == '#' { return .Skip }
+    let name = toks[0].of(line)
+    if toks.len() < 3 || toks[1].to - toks[1].from != 1 || !is_octal(line[toks[2].from]) {
+        return .Bad { why: "device table line $lineno skipped: bad format for entry '${show(name)}'" }
+    }
+    let mtok = toks[2].of(line)
+    let mode: u16 = 0
+    let k: u64 = 0
+    while k < mtok.len && is_octal(mtok[k]) {
+        mode = ((mode & 0x1FF) << 3) | (mtok[k] - '0').to_u16()
+        k += 1
+    }
+    // the numbers end at the first field that is not one, or that has a tail
+    let vals: [u64; 7] = [0u64; 7]
+    let negative = false
+    let ended = k < mtok.len
+    for v in 0..7 {
+        if ended || 3 + v >= toks.len() { break }
+        let t = toks[3 + v].of(line)
+        negative = t[0] == '-' && t.len > 1 && is_digit(t[1])
+        if !is_digit(t[0]) { break }
+        let j: u64 = 0
+        while j < t.len && is_digit(t[j]) {
+            vals[v] = vals[v].saturating_mul(10).saturating_add((t[j] - '0').to_u64())
+            j += 1
+        }
+        ended = j < t.len
+    }
+    if negative || vals[0] > MAX_ID || vals[1] > MAX_ID || vals[2] > MAX_MAJOR || vals[3] > MAX_MINOR {
+        return .Bad { why: "device table line $lineno skipped: value out of range for entry '${show(name)}'" }
+    }
+    .Line { line: DevLine {
+        name: name.to_vec(), typ: line[toks[1].from], mode, uid: vals[0].to_u32(), gid: vals[1].to_u32(),
+        major: vals[2].to_u32(), minor: vals[3].to_u32(), start: vals[4], inc: vals[5], count: vals[6],
+    } }
+}
+
+/// Applies device table `src` (`-` = standard input) relative to `target`.
+pub fn add_devtable(mut s: Scan, src: [u8], target: u32) needs { std.os.Libc, std.sys.Stdio } fails { Fault } {
+    let name = show(src)
+    let text = Vec.new<u8>()
+    let mtime = s.tree.t_fs
+    if std.bytes.eq(src, b"-") {
+        try { read_to_end(0, mut text)? } catch { std.os.Errno { code } => fail io_fault("standard input", code) }
+    } else {
+        mtime = regular_file(src)?.mtime
+        try {
+            let fd = open_fd(src, std.os.O_RDONLY, 0)?
+            defer close_fd(fd)
+            read_to_end(fd, mut text)?
+        } catch { std.os.Errno { code } => fail io_fault(name, code) }
+    }
+    let lineno: u64 = 0
+    let from: u64 = 0
+    while from <= text.len() {
+        let to = std.bytes.find_byte(text, from, text.len(), '\n')
+        lineno += 1
+        match parse_devline(text.view_range(from, to), lineno) {
+            .Skip => {},
+            .Bad { why } => warn(why),
+            .Line { line } => apply_devline(mut s.tree, line, lineno, target, mtime),
+        }
+        from = to + 1
+    }
+}
+
+/// The metadata of input file `src`, which must be a regular file.
+pub fn regular_file(src: [u8]) -> HostStat needs { std.os.Libc } fails { Fault } {
+    if stat_path(src) is .Some(st) {
+        if st.kind == S_IFREG { return st }
+    }
+    fail fatal("${show(src)} should be a file")
+}
+
+priv fn apply_devline(mut t: Tree, l: DevLine, lineno: u64, target: u32, mtime: i64) needs { std.sys.Stdio } {
+    if !(l.typ is 'f' | 'd' | 'c' | 'b' | 'p' | 's') {
+        if l.typ == 'l' {
+            warn("device table line $lineno skipped: symlinks need a target ('${show(l.name)}')")
+        } else {
+            let typ: [u8; 1] = [l.typ]
+            warn("bad type '${show(typ)}' for entry '${show(l.name)}'")
+        }
+        return
+    }
+    if l.count == 0 {
+        apply_devnode(mut t, l.name, l, l.minor.to_i64(), lineno, target, mtime)
+        return
+    }
+    for i in l.start..max(l.start, l.count) {
+        let name = l.name.clone()
+        name.push_u64(i)
+        // beyond any device number, all values are equally out of range
+        let step: u64 = min(i.saturating_mul(l.inc), 1 << 62)
+        let minor = l.minor.to_i64() + step.to_i64() - min(l.start, 1 << 62).to_i64()
+        apply_devnode(mut t, name, l, minor, lineno, target, mtime)
+    }
+}
+
+priv fn apply_devnode(mut t: Tree, name: [u8], l: DevLine, minor: i64, lineno: u64, target: u32, mtime: i64)
+    needs { std.sys.Stdio }
+{
+    let (comps, dotdot) = components(name)
+    let n = comps.len()
+    let parents = if n > 0 { n - 1 } else { 0 }
+    let base = if n > 0 { comps[n - 1].of(name) } else { name[..0] }
+    let parent = if dotdot { NONE } else { t.lookup(target, name, comps.view_of()[..parents]) }
+    if parent == NONE || !t.nodes[parent.to_u64()].is_dir() {
+        warn("device table line $lineno skipped: can't find directory '/${show(join_components(name, comps, parents))}' to create '${show(base)}'")
+        return
+    }
+    let existing = if n == 0 { parent } else { t.child(parent, base) }
+    if existing != NONE {
+        let e = existing.to_u64()
+        t.nodes[e].meta = Meta { perm: l.mode, uid: l.uid, gid: l.gid, mtime: t.nodes[e].meta.mtime }
+        return
+    }
+    if minor < 0 || minor > MAX_MINOR.to_i64() {
+        warn("device table line $lineno: minor number $minor out of range for '${show(name)}', skipped")
+        return
+    }
+    let kind: Kind = match l.typ {
+        'f' => .Reg { size: 0, data: .Zero },
+        'd' => .Dir,
+        'c' => .Chr { major: l.major, minor: minor.to_u32() },
+        'b' => .Blk { major: l.major, minor: minor.to_u32() },
+        'p' => .Fifo,
+        _ => .Sock,
+    }
+    let id = t.push(Node { kind, meta: Meta { perm: l.mode, uid: l.uid, gid: l.gid, mtime } })
+    t.link_child(parent, base, id)
+}

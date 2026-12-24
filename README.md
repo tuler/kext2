@@ -240,6 +240,11 @@ The differences that do not change file content:
   the allocation policy of SPEC §9 and sorts directory entries.
 * Huge directories and huge files take linear time.
 
+## Blood port
+
+[`blood/`](blood/README.md) holds a port of the command line tool to the Blood
+language, with a comparison of output and speed.
+
 ## Comparison harness
 
 `compare/` runs kext2, mkext2 and xgenext2fs from the outside and inspects

@@ -1,0 +1,216 @@
+/// Unit tests of the parts that need no files. `compare/diff.py` tests whole images.
+namespace kext2
+
+priv fn fails_with<T>(r: Result<T, Fault>) -> bool { r is .Err(_) }
+
+test "superblocks are in groups 0, 1 and the powers of 3, 5 and 7" {
+    let want: [u64; 9] = [0, 1, 3, 5, 7, 9, 25, 27, 49]
+    let found: Vec<u64> = []
+    for g in 0..60 {
+        if has_super(g) { found.push(g) }
+    }
+    assert std.slice.eq(found, want)
+    let n: u64 = 0
+    for g in 0..3000 {
+        assert count_super(g) == n
+        if has_super(g) { n += 1 }
+    }
+}
+
+test "the worked example of the specification" {
+    assert size_for(3, 0, 14)? == 8
+    let .Valid { geo } = geometry(8, 14) else { fail fatal("invalid") }
+    assert geo == Geometry { blocks: 8, groups: 1, bpg: 8, ipg: 32, itb: 1, gdb: 1, capacity: 3 }
+    assert DataMap.new(geo).block(0) == 5
+}
+
+/// The geometry exactly as R-GEO-2 writes it, without shortcuts.
+priv fn geometry_ref(n: u64, inodes: u64) -> Geo {
+    let bpg = min(32768, div_ceil(div_ceil(n, max(div_ceil(inodes, 32768), 1)), 8) * 8)
+    let cap: i64 = 0
+    while bpg >= 8 {
+        let g = div_ceil(n, bpg)
+        let ipg = max(div_ceil(div_ceil(inodes, g), 32) * 32, 16)
+        let itb = ipg / 32
+        let gdb = div_ceil(g * 32, 4096)
+        cap = n.to_i64()
+        let fits = true
+        for x in 0..g {
+            let overhead = (if has_super(x) { 1 + gdb } else { 0 }) + 2 + itb
+            let size = if x + 1 < g { bpg } else { n - (g - 1) * bpg }
+            cap -= overhead.to_i64()
+            if size <= overhead { fits = false }
+        }
+        if ipg <= 32768 {
+            if bpg <= itb + 3 || cap <= 0 { return .Invalid { capacity: cap } }
+            if fits {
+                return .Valid { geo: Geometry { blocks: n, groups: g, bpg, ipg, itb, gdb, capacity: cap.to_u64() } }
+            }
+        }
+        bpg -= 8
+    }
+    .Invalid { capacity: cap }
+}
+
+test "geometries match the reference" {
+    let inodes: [u64; 7] = [11, 64, 1000, 9000, 40000, 70000, 400_000]
+    let b: u64 = 2
+    while b < 160_000 {
+        for i in inodes { assert geometry(b, i) == geometry_ref(b, i) }
+        b += 1789
+    }
+    let odd: [u64; 6] = [32769, 32800, 65538, 98305, 262145, 800_001]
+    for b in odd {
+        for i in inodes { assert geometry(b, i) == geometry_ref(b, i) }
+    }
+}
+
+test "too many inodes" {
+    assert inodes_feasible(100_000)
+    assert !inodes_feasible(4_294_967_296)
+    assert fails_with(try { .Ok(size_for(1, 0, 5_000_000_000)?) } catch { e => .Err(e) })
+}
+
+test "blocks of a dense file" {
+    let v: Vec<Extent> = []
+    push_extents(7, 12 + 1024 + 1500, 100, mut v)
+    let want: [(u8, u32, u32); 8] = [
+        (0, 0, 12), (1, 12, 1), (0, 12, 1024), (2, 1036, 1),
+        (1, 1036, 1), (0, 1036, 1024), (1, 2060, 1), (0, 2060, 476),
+    ]
+    assert v.len() == 8
+    let pos: u64 = 100
+    for i in 0..v.len() {
+        assert (v[i].level, v[i].lstart, v[i].len) == want[i]
+        assert v[i].start == pos
+        pos += v[i].len.to_u64()
+    }
+    let sizes: [u64; 9] = [0, 1, 12, 13, 1035, 1036, 1037, TRIPLE + 1, TRIPLE + 1024 * 1024 + 5]
+    for n in sizes {
+        let v: Vec<Extent> = []
+        push_extents(1, n, 0, mut v)
+        let indirect: u64 = 0
+        for e in v {
+            if e.level > 0 { indirect += 1 }
+        }
+        assert indirect == dense_indirect(n)
+    }
+}
+
+test "device numbers" {
+    assert encode_dev(1, 3) == (259, 0)
+    assert encode_dev(300, 70000).0 == 0
+    assert encode_dev(255, 255) == (65535, 0)
+}
+
+test "directory entries fill their block" {
+    let b: [u8; 64] = [0u8; 64]
+    let w = DirWriter {}
+    w.push(mut b, 2, b".", 2)
+    w.push(mut b, 11, b"abcde", 1)
+    w.finish(mut b)
+    assert std.bytes.load_u16_le(b, 4) == 12
+    assert std.bytes.load_u32_le(b, 12) == 11
+    assert std.bytes.load_u16_le(b, 16) == 52
+    assert std.bytes.eq(b[20..25], b"abcde")
+}
+
+/// Parses a command line whose words are separated by spaces.
+priv fn command(line: str) -> Options needs { std.sys.Stdio } fails { Fault } {
+    let args: Vec<Vec<u8>> = []
+    let b = std.bytes.of_str(line)
+    let from: u64 = 0
+    while from < b.len() {
+        let to = std.bytes.find_byte(b, from, b.len(), ' ')
+        args.push(b.view_range(from, to).to_vec())
+        from = to + 1
+    }
+    let .Run { options } = parse_args(args)? else { fail fatal("not a build") }
+    options
+}
+
+priv fn refused(line: str) -> bool needs { std.sys.Stdio } {
+    fails_with(try { .Ok(command(line)?) } catch { e => .Err(e) })
+}
+
+test "command lines" {
+    provide { std.sys.Stdio.Capture } {
+        let o = command("-fPU 300 img")?
+        assert o.squash_perms && o.time == .Fake && o.squash_uid == .Some(300)
+        assert command("-U300 img -U 400")?.squash_uid == .Some(400)
+        assert std.bytes.eq(command("-- -img")?.image, b"-img")
+        let o = command("--free-space=300 --root ab:/x/./y/ img")?
+        assert o.free_space == 300 && o.layers.len() == 1
+        assert std.bytes.eq(o.layers[0].src, b"ab") && std.bytes.eq(o.layers[0].path, b"/x/./y/")
+        assert command("--free 300 img")?.free_space == 300
+        assert command("--timestamp 5 img")?.time == .Fixed { secs: 5 }
+        assert command("--free-space 2GiB img")?.free_space == 2_147_483_648
+        let bad: [str; 12] = [
+            "", "a b", "--squash- 300 img", "--bogus img", "--faketime=1 img", "-Z img", "-U -P img", "-U 4294967295 img",
+            "--timestamp 2147483648 img", "-f --timestamp 1 img", "--free-space 17T img", "-d ab:/x/../y img",
+        ]
+        for line in bad { assert refused(line) }
+    }
+}
+
+priv fn devline(s: str) -> DevLine fails { Fault } {
+    let .Line { line } = parse_devline(std.bytes.of_str(s), 1) else { fail fatal("not a line") }
+    line
+}
+
+test "device table lines" {
+    let l = devline("/dev/hda b 640 0 6 3 1 1 1 4")?
+    assert l.typ == 'b' && l.mode == 0o640 && l.uid == 0 && l.gid == 6 && l.major == 3 && l.minor == 1
+    assert l.start == 1 && l.inc == 1 && l.count == 4
+    // numbers end at the first other character, and with them the line
+    let l = devline("/x c 6a0 5 5 1 1")?
+    assert l.mode == 6 && l.uid == 0 && l.major == 0
+    assert devline("/x c 170600 0 0 1 1")?.mode == 0o600
+    let l = devline("/x c 600 0 0 12x 5")?
+    assert l.major == 12 && l.minor == 0
+    let bad: [str; 5] = ["/x c", "/x cc 600", "/x c 9600", "/x c 600 -1 0", "/x c 600 0 0 4096 0"]
+    for s in bad { assert parse_devline(std.bytes.of_str(s), 1) is .Bad(_) }
+    assert parse_devline(b"  # comment", 1) is .Skip
+    assert parse_devline(b"   ", 1) is .Skip
+}
+
+priv fn number(f: [u8]) -> i64 fails { Fault } {
+    let .Some(n) = parse_numeric(f) else { fail fatal("not a number") }
+    n.to_signed()
+}
+
+test "numbers in tar headers" {
+    assert number(b"0000644\x00")? == 0o644
+    assert number(b"   755 \x00")? == 0o755
+    assert number(b"\x00\x00\x00\x00")? == 0
+    assert parse_numeric(b"12x4") is .None
+    assert number(b"\x80\x00\x00\x00\x01\x10")? == 272
+    assert number(b"\xFF\xFF\xFF\xFF")? == 0 - 1
+    assert number(b"\xFF\xFF\xFF\xFF\xFC\x18")? == 0 - 1000
+}
+
+test "pax times are rounded down" {
+    assert parse_pax_time(b"1792179200.92920064") == .Some(1792179200)
+    assert parse_pax_time(b"-1.5") == .Some(0 - 2)
+    assert parse_pax_time(b"-1000.000") == .Some(0 - 1000)
+    assert parse_pax_time(b"12abc") is .None
+}
+
+test "sparse maps" {
+    let overlap: [Chunk; 2] = [Chunk { off: 10, len: 5 }, Chunk { off: 12, len: 1 }]
+    assert fails_with(try { .Ok(sparse_regions(overlap, 100, 0, 10)?) } catch { e => .Err(e) })
+    assert fails_with(try { .Ok(sparse_regions(overlap[..1], 12, 0, 10)?) } catch { e => .Err(e) })
+    let map: [Chunk; 3] = [Chunk { off: 10, len: 5 }, Chunk { off: 20, len: 0 }, Chunk { off: 30, len: 2 }]
+    let r = sparse_regions(map, 100, 7, 7)?
+    assert r.len() == 2
+    assert r[1].off == 30 && r[1].len == 2 && r[1].src_off == 12
+    assert parse_map_list(b"102400,3072,512000,2048,2097152,0")?.len() == 3
+}
+
+test "compression formats" {
+    assert detect(b"\x1F\x8B\x08") == .Gzip
+    assert detect(b"BZh91") == .Bzip2
+    assert detect(b"\xFD7zXZ\x00") == .Xz
+    assert detect(b"\x28\xB5\x2F\xFD") == .Zstd
+    assert detect(b"ustar") == .None
+}

@@ -1,0 +1,31 @@
+/// The error type and the diagnostics.
+namespace kext2
+
+/// An error that makes kext2 exit with status 1.
+@derive(Eq)
+pub struct Fault {
+    /// Human-readable message, without the `kext2: ` prefix.
+    msg: str
+    /// A command-line usage error: a hint to `--help` follows it.
+    usage: bool = false
+}
+
+pub fn fatal(msg: str) -> Fault { Fault { msg: msg.clone() } }
+
+pub fn usage_fault(msg: str) -> Fault { Fault { msg: msg.clone(), usage: true } }
+
+/// The OS text for `code`, in the wording of Rust's `std::io::Error`.
+pub fn errno_text(code: i32) -> str {
+    let e = std.os.Errno { code }
+    "${e.message()} (os error ${code})"
+}
+
+/// A failed system call on `what`.
+pub fn io_fault(what: str, code: i32) -> Fault { fatal("$what: ${errno_text(code)}") }
+
+/// Bytes rendered for messages (lossy UTF-8).
+pub fn show(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+pub fn warn(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("kext2: warning: $msg") }
+
+pub fn info(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("kext2: $msg") }

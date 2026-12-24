@@ -1,0 +1,287 @@
+/// Command line (SPEC §2): GNU `getopt_long` semantics and option validation.
+namespace kext2
+
+pub const VERSION: str = "0.2.0"
+
+pub const USAGE: str = """
+    Usage: kext2 [options] image
+    Create an ext2 filesystem image (4 KiB blocks) from directories, tar archives
+    and device tables, without root privileges ('-' as image writes to standard
+    output).
+
+      -d, --root <directory>[:path]     Copy a local directory into path (or root)
+      -a, --tarball <file>[:path]       Copy a tar archive (plain, gzip, bzip2, xz or
+                                        zstd; '-' = stdin) into path (or root)
+      -D, --devtable <file>[:path]      Add or fix up nodes from a device table
+          --free-space <bytes>          Free space to leave in the image, with one
+                                        free inode per 16 KiB of it (suffixes K, M,
+                                        G, T: powers of 1024)
+      -L, --volume-label <string>       Volume label (up to 16 bytes)
+      -f, --faketime                    Every timestamp is 0
+      -q, --squash <uid>                Same as "-U <uid> -P"
+      -U, --squash-uids <uid>           Every file is owned by <uid>:<uid>
+      -P, --squash-perms                Clear group and other permissions
+          --timestamp <secs>            Every timestamp is <secs>
+          --clamp-timestamps <secs>     Filesystem time <secs>; later file times
+                                        are clamped to it
+      -h, --help                        Show this help
+      -V, --version                     Show the version
+      -v, --verbose                     Describe the image built
+
+    Without a timestamp option the filesystem time is $$SOURCE_DATE_EPOCH or the
+    current time.
+
+    """
+
+@derive(Copy, Eq, Show)
+pub enum LayerKind { Dir, Tar, DevTable }
+
+/// One `-d`, `-a` or `-D` argument.
+@derive(Eq, Show)
+pub struct Layer {
+    kind: LayerKind
+    /// Source path (`-` = standard input for tar and device tables).
+    src: Vec<u8>
+    /// Target directory in the image (empty = root).
+    path: Vec<u8>
+}
+
+/// Timestamp policy (R-TIME-1).
+@derive(Copy, Eq, Show)
+pub enum TimeMode {
+    /// `SOURCE_DATE_EPOCH` or the wall clock; file times from the inputs.
+    Default
+    /// `-f`: every time is 0.
+    Fake
+    /// `--timestamp S`.
+    Fixed { secs: i64 }
+    /// `--clamp-timestamps S`.
+    Clamp { secs: i64 }
+}
+
+@derive(Eq, Show)
+pub struct Options {
+    image: Vec<u8> = []
+    layers: Vec<Layer> = []
+    /// `--free-space`, in bytes.
+    free_space: u64 = 0
+    label: [u8; 16] = [0u8; 16]
+    time: TimeMode = .Default
+    squash_uid: Option<u32> = .None
+    squash_perms: bool = false
+    verbose: bool = false
+}
+
+/// Result of parsing the command line.
+@derive(Eq, Show)
+pub enum Action {
+    Run { options: Options }
+    Help
+    Version
+}
+
+/// An option: its long name, whether it takes an argument, and its short character, or a control
+/// character for the long-only options.
+struct Opt {
+    long: str
+    takes_arg: bool
+    val: u8
+}
+
+priv const TIMESTAMP: u8 = 1
+priv const CLAMP: u8 = 2
+priv const FREE_SPACE: u8 = 3
+
+priv fn options_table() -> Vec<Opt> {
+    [
+        Opt { long: "root", takes_arg: true, val: 'd' },
+        Opt { long: "devtable", takes_arg: true, val: 'D' },
+        Opt { long: "tarball", takes_arg: true, val: 'a' },
+        Opt { long: "free-space", takes_arg: true, val: FREE_SPACE },
+        Opt { long: "volume-label", takes_arg: true, val: 'L' },
+        Opt { long: "faketime", takes_arg: false, val: 'f' },
+        Opt { long: "squash", takes_arg: true, val: 'q' },
+        Opt { long: "squash-uids", takes_arg: true, val: 'U' },
+        Opt { long: "squash-perms", takes_arg: false, val: 'P' },
+        Opt { long: "help", takes_arg: false, val: 'h' },
+        Opt { long: "version", takes_arg: false, val: 'V' },
+        Opt { long: "verbose", takes_arg: false, val: 'v' },
+        Opt { long: "timestamp", takes_arg: true, val: TIMESTAMP },
+        Opt { long: "clamp-timestamps", takes_arg: true, val: CLAMP },
+    ]
+}
+
+/// How messages name an option.
+priv fn Opt.shown(o: Opt) -> str {
+    if o.val < ' ' { return "--${o.long}" }
+    let short: [u8; 1] = [o.val]
+    "-${show(short)}/--${o.long}"
+}
+
+/// The value of a string of decimal digits; `.None` if it is empty, has other characters or does
+/// not fit.
+pub fn parse_decimal(b: [u8]) -> Option<u64> {
+    if b.len == 0 { return .None }
+    let v: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+/// An unsigned decimal number in `lo..=hi` (R-CLI-4).
+priv fn parse_num(what: str, arg: [u8], lo: u64, hi: u64) -> u64 fails { Fault } {
+    if parse_decimal(arg) is .Some(v) {
+        if v >= lo && v <= hi { return v }
+    }
+    fail usage_fault("invalid value '${show(arg)}' for $what: expected a decimal number in $lo..$hi")
+}
+
+/// Splits `src[:path]` at the first `:` and checks the image path (R-CLI-6).
+pub fn parse_layer(kind: LayerKind, arg: [u8]) -> Layer fails { Fault } {
+    let colon = std.bytes.find_byte(arg, 0, arg.len, ':')
+    let path = arg[min(colon + 1, arg.len)..]
+    let (_, dotdot) = components(path)
+    if dotdot { fail usage_fault("invalid image path in '${show(arg)}': '..' is not allowed") }
+    Layer { kind, src: arg[..colon].to_vec(), path: path.to_vec() }
+}
+
+/// Largest `--free-space`: 16 TiB, the size limit of ext2 with 4 KiB blocks.
+priv const MAX_FREE_SPACE: u64 = 17_592_186_044_416
+
+/// A byte count: a decimal number with an optional binary suffix (`K`, `M`, `G`, `T`, optionally
+/// followed by `iB`, in any case).
+priv fn parse_size(what: str, arg: [u8]) -> u64 fails { Fault } {
+    let digits: u64 = 0
+    while digits < arg.len && arg[digits] >= '0' && arg[digits] <= '9' { digits += 1 }
+    let suffix = arg[digits..]
+    let known = suffix.len == 0 || suffix.len == 1
+        || (suffix.len == 3 && (suffix[1] | 0x20) == 'i' && (suffix[2] | 0x20) == 'b')
+    let shift: u64 = if !known { 99 } else if suffix.len == 0 { 0 } else {
+        match suffix[0] | 0x20 { 'k' => 10, 'm' => 20, 'g' => 30, 't' => 40, _ => 99 }
+    }
+    if shift == 99 {
+        fail usage_fault("invalid value '${show(arg)}' for $what: expected a number of bytes, optionally with K, M, G or T")
+    }
+    parse_num(what, arg[..digits], 0, MAX_FREE_SPACE >> shift)? << shift
+}
+
+/// Applies one option. Returns the action that ends the parsing, if it has one.
+priv fn apply(mut o: Options, opt: Opt, arg: [u8]) -> Option<Action> needs { std.sys.Stdio } fails { Fault } {
+    match opt.val {
+        'd' => o.layers.push(parse_layer(.Dir, arg)?),
+        'a' => o.layers.push(parse_layer(.Tar, arg)?),
+        'D' => o.layers.push(parse_layer(.DevTable, arg)?),
+        'L' => {
+            if arg.len > 16 { warn("volume label '${show(arg)}' truncated to 16 bytes") }
+            o.label = [0u8; 16]
+            for i in 0..min(arg.len, 16) { o.label[i] = arg[i] }
+        },
+        'f' => { o.time = .Fake },
+        'q' => {
+            o.squash_uid = .Some(parse_num(opt.shown(), arg, 0, MAX_ID.to_u64())?.to_u32())
+            o.squash_perms = true
+        },
+        'U' => { o.squash_uid = .Some(parse_num(opt.shown(), arg, 0, MAX_ID.to_u64())?.to_u32()) },
+        'P' => { o.squash_perms = true },
+        'h' => return .Some(.Help),
+        'V' => return .Some(.Version),
+        'v' => { o.verbose = true },
+        TIMESTAMP => { o.time = .Fixed { secs: parse_num(opt.shown(), arg, 0, 0x7FFF_FFFF)?.to_i64() } },
+        CLAMP => { o.time = .Clamp { secs: parse_num(opt.shown(), arg, 0, 0x7FFF_FFFF)?.to_i64() } },
+        _ => { o.free_space = parse_size(opt.shown(), arg)? },
+    }
+    .None
+}
+
+/// Index in `table` of the long option `name`, which may be abbreviated.
+priv fn find_long(table: [Opt], name: [u8]) -> u64 fails { Fault } {
+    let found: Vec<u64> = []
+    for i in 0..table.len {
+        let long: [u8] = table[i].long
+        if std.bytes.eq(long, name) { return i }
+        if long.len > name.len && std.bytes.eq(long[..name.len], name) { found.push(i) }
+    }
+    if found.len() == 0 { fail usage_fault("unrecognized option '--${show(name)}'") }
+    if found.len() > 1 {
+        let names = ""
+        for i in found { names.push(" '--${table[i].long}'") }
+        fail usage_fault("option '--${show(name)}' is ambiguous; possibilities:$names")
+    }
+    found[0]
+}
+
+/// Parses the arguments (without the program name).
+pub fn parse_args(args: [Vec<u8>]) -> Action needs { std.sys.Stdio } fails { Fault } {
+    let table = options_table()
+    let o = Options {}
+    let time_opts: Vec<u8> = []
+    let operands: Vec<u64> = []
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i].view_of()
+        i += 1
+        if std.bytes.eq(arg, b"--") {
+            for k in i..args.len { operands.push(k) }
+            break
+        }
+        if arg.len < 2 || arg[0] != '-' {
+            operands.push(i - 1)
+            continue
+        }
+        if arg[1] == '-' {
+            let eq = std.bytes.find_byte(arg, 2, arg.len, '=')
+            let opt = table[find_long(table, arg[2..eq])?]
+            let value = arg[min(eq + 1, arg.len)..]
+            if !opt.takes_arg && eq < arg.len {
+                fail usage_fault("option '--${opt.long}' doesn't allow an argument")
+            }
+            if opt.takes_arg && eq == arg.len {
+                if i == args.len { fail usage_fault("option '--${opt.long}' requires an argument") }
+                value = args[i].view_of()
+                i += 1
+            }
+            note_time(opt, mut time_opts)
+            if apply(mut o, opt, value)? is .Some(a) { return a }
+            continue
+        }
+        // a cluster of short options
+        let j: u64 = 1
+        while j < arg.len {
+            let c = arg[j]
+            j += 1
+            let found = std.slice.find_index(table.view_of()) { x => x.val == c && c > ' ' }
+            let .Some(at) = found else { fail usage_fault("invalid option -- '${show(arg[j - 1..j])}'") }
+            let opt = table[at]
+            let value = arg[arg.len..]
+            if opt.takes_arg {
+                if j < arg.len {
+                    value = arg[j..]
+                    j = arg.len
+                } else if i < args.len {
+                    value = args[i].view_of()
+                    i += 1
+                } else {
+                    fail usage_fault("option requires an argument -- '${show(arg[j - 1..j])}'")
+                }
+            }
+            note_time(opt, mut time_opts)
+            if apply(mut o, opt, value)? is .Some(a) { return a }
+        }
+    }
+    if time_opts.len() > 1 {
+        fail usage_fault("-f/--faketime, --timestamp and --clamp-timestamps are mutually exclusive")
+    }
+    if operands.len() == 0 { fail usage_fault("Not enough arguments") }
+    if operands.len() > 1 { fail usage_fault("Too many arguments") }
+    o.image = args[operands[0]].clone()
+    .Run { options: move o }
+}
+
+/// Collects the distinct timestamp options seen.
+priv fn note_time(opt: Opt, mut seen: Vec<u8>) {
+    if (opt.val == 'f' || opt.val == TIMESTAMP || opt.val == CLAMP) && !seen.contains(opt.val) { seen.push(opt.val) }
+}

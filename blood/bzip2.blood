@@ -1,0 +1,300 @@
+/// A bzip2 decoder. Blood's standard library and packages have none.
+namespace kext2
+
+/// Symbols of a block's Huffman codes: RUNA, RUNB, 255 move-to-front positions, end of block.
+priv const MAX_SYMBOLS: u64 = 258
+priv const MAX_CODE_LEN: u64 = 20
+/// Codes up to this length are decoded with one table lookup.
+priv const FAST_BITS: u64 = 10
+/// Symbols decoded with one Huffman table before the next selector.
+priv const GROUP_SYMBOLS: u64 = 50
+priv const BLOCK_MAGIC: u64 = 0x3141_5926_5359
+priv const END_MAGIC: u64 = 0x1772_4538_5090
+
+priv fn corrupt() -> Fault { fatal("bzip2: corrupt data") }
+
+/// A canonical Huffman code.
+struct BzCode {
+    /// By the next `FAST_BITS` bits: `symbol << 4 | length`, or 0 for a longer code.
+    fast: Vec<u16>
+    /// Per length, the first code after the codes of that length, aligned to `MAX_CODE_LEN` bits.
+    limit: [u64; 21]
+    /// Per length, what to add to a code of that length for its position in `symbols`.
+    base: [i64; 21]
+    symbols: Vec<u16>
+}
+
+priv fn BzCode.new(lens: [u8]) -> BzCode fails { Fault } {
+    let c = BzCode { fast: Vec.filled(1 << FAST_BITS, 0), limit: [0u64; 21], base: [0i64; 21], symbols: [] }
+    let code: u64 = 0
+    for len in 1..MAX_CODE_LEN + 1 {
+        c.base[len] = c.symbols.len().to_i64() - code.to_i64()
+        for s in 0..lens.len {
+            if lens[s] != len { continue }
+            if code >> len != 0 { fail corrupt() }
+            c.symbols.push(s.to_u16())
+            if len <= FAST_BITS {
+                let from = code << (FAST_BITS - len)
+                std.slice.fill(
+                    mut c.fast.slice_mut(from, from + (1 << (FAST_BITS - len))), ((s << 4) | len).to_u16(),
+                )
+            }
+            code += 1
+        }
+        c.limit[len] = code << (MAX_CODE_LEN - len)
+        code = code << 1
+    }
+    c
+}
+
+/// Bits from the compressed input, most significant first.
+struct BzBits {
+    feed: Feed
+    acc: u64
+    count: u64
+}
+
+/// Makes at least `n <= 48` bits available, padding with zeros after the end of the input.
+@inline
+priv fn BzBits.need(mut b: BzBits, n: u64) needs { std.os.Libc } fails { Fault } {
+    if b.count < n { b.refill(n)? }
+}
+
+priv fn BzBits.refill(mut b: BzBits, n: u64) needs { std.os.Libc } fails { Fault } {
+    while b.count <= 56 {
+        if b.feed.at == b.feed.end && b.feed.fill()? == 0 {
+            if b.count < n { fail fatal("bzip2: unexpected end of file") }
+            return
+        }
+        b.acc = (b.acc << 8) | b.feed.buf[b.feed.at].to_u64()
+        b.feed.at += 1
+        b.count += 8
+    }
+}
+
+@inline
+priv fn BzBits.take(mut b: BzBits, n: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+    b.need(n)?
+    b.count -= n
+    (b.acc >> b.count) & ((1 << n) - 1)
+}
+
+@inline
+priv fn BzBits.symbol(mut b: BzBits, c: BzCode) -> u64 needs { std.os.Libc } fails { Fault } {
+    if b.count < MAX_CODE_LEN { b.top_up()? }
+    // `top_up` leaves fewer bits only at the end of the input
+    let window = if b.count >= MAX_CODE_LEN {
+        (b.acc >> (b.count - MAX_CODE_LEN)) & 0xF_FFFF
+    } else {
+        (b.acc << (MAX_CODE_LEN - b.count)) & 0xF_FFFF
+    }
+    let e = c.fast[window >> (MAX_CODE_LEN - FAST_BITS)].to_u64()
+    let len = e & 15
+    let sym = e >> 4
+    if e == 0 {
+        len = FAST_BITS + 1
+        while len <= MAX_CODE_LEN && window >= c.limit[len] { len += 1 }
+        if len > MAX_CODE_LEN { fail corrupt() }
+        let i = (window >> (MAX_CODE_LEN - len)).to_i64() + c.base[len]
+        if i < 0 || i >= c.symbols.len().to_i64() { fail corrupt() }
+        sym = c.symbols[i.to_u64()].to_u64()
+    }
+    if len > b.count { fail fatal("bzip2: unexpected end of file") }
+    b.count -= len
+    sym
+}
+
+@inline(never)
+priv fn BzBits.top_up(mut b: BzBits) needs { std.os.Libc } fails { Fault } { b.refill(0)? }
+
+/// The bzip2 CRC-32 of `d` continued from `crc` (most significant bit first).
+priv fn bz_crc(table: [u32], crc: u32, d: [u8]) -> u32 {
+    let c = crc
+    for x in d { c = (c << 8) ^ table[((c >> 24) ^ x.to_u32()).to_u64()] }
+    c
+}
+
+priv fn bz_crc_table() -> Vec<u32> {
+    let t = Vec.with_capacity<u32>(256)
+    for i in 0..256 {
+        let c = i.to_u32() << 24
+        for _ in 0..8 { c = if c >> 31 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 } }
+        t.push(c)
+    }
+    t
+}
+
+/// Decodes all concatenated streams of `feed` into `out`.
+pub fn bunzip2(move feed: Feed, mut out: Outlet) needs { std.os.Libc } fails { Fault, Stopped } {
+    let b = BzBits { feed: move feed, acc: 0, count: 0 }
+    let crc_table = bz_crc_table()
+    let tt = Vec.new<u32>()
+    let streams: u64 = 0
+    loop {
+        b.count -= b.count % 8 // streams start at byte boundaries
+        b.refill(0)?
+        if b.count == 0 && streams > 0 { return }
+        let magic = b.take(32)?
+        let level = magic & 0xFF
+        if magic >> 8 != 0x42_5A68 || level < '1' || level > '9' { fail corrupt() }
+        streams += 1
+        let combined: u32 = 0
+        loop {
+            let m = b.take(48)?
+            let stored = b.take(32)?.to_u32()
+            if m == END_MAGIC {
+                if stored != combined { fail fatal("bzip2: checksum mismatch") }
+                break
+            }
+            if m != BLOCK_MAGIC { fail corrupt() }
+            let origin = read_block(mut b, (level - '0') * 100_000, mut tt)?
+            let crc = emit_block(tt, origin, crc_table, mut out)?
+            if crc != stored { fail fatal("bzip2: checksum mismatch") }
+            combined = ((combined << 1) | (combined >> 31)) ^ crc
+        }
+    }
+}
+
+/// Reads one block up to its inverse Burrows-Wheeler links: `tt[i]` holds a byte in its low 8 bits
+/// and the index of the next element above them. Returns the first index.
+priv fn read_block(mut b: BzBits, max_len: u64, mut tt: Vec<u32>) -> u64 needs { std.os.Libc } fails { Fault } {
+    if b.take(1)? != 0 { fail fatal("bzip2: randomised blocks are not supported") }
+    let origin = b.take(24)?
+    // the byte values in use, as the initial move-to-front list
+    let mtf: [u8; 256] = [0u8; 256]
+    let in_use: u64 = 0
+    let ranges = b.take(16)?
+    for i in 0..16 {
+        if (ranges >> (15 - i)) & 1 == 0 { continue }
+        let bits = b.take(16)?
+        for j in 0..16 {
+            if (bits >> (15 - j)) & 1 == 0 { continue }
+            mtf[in_use] = (i * 16 + j).to_u8()
+            in_use += 1
+        }
+    }
+    let tables = b.take(3)?
+    let nselectors = b.take(15)?
+    if in_use == 0 || tables < 2 || tables > 6 || nselectors == 0 { fail corrupt() }
+    let selectors = Vec.with_capacity<u8>(nselectors)
+    let order: [u8; 6] = [0, 1, 2, 3, 4, 5]
+    for _ in 0..nselectors {
+        let j: u64 = 0
+        while b.take(1)? != 0 {
+            j += 1
+            if j >= tables { fail corrupt() }
+        }
+        let s = order[j]
+        while j > 0 {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[0] = s
+        selectors.push(s)
+    }
+    let end_of_block = in_use + 1
+    let codes = Vec.with_capacity<BzCode>(tables)
+    for _ in 0..tables {
+        let lens = Vec.with_capacity<u8>(MAX_SYMBOLS)
+        let len = b.take(5)?
+        for _ in 0..end_of_block + 1 {
+            loop {
+                if len < 1 || len > MAX_CODE_LEN { fail corrupt() }
+                if b.take(1)? == 0 { break }
+                if b.take(1)? == 0 { len += 1 } else { len -= 1 }
+            }
+            lens.push(len.to_u8())
+        }
+        codes.push(BzCode.new(lens)?)
+    }
+
+    tt.clear()
+    tt.reserve(max_len)
+    let counts: [u32; 256] = [0u32; 256]
+    let run: u64 = 0
+    let run_bit: u64 = 1
+    let group: u64 = 0
+    let left: u64 = 0
+    let table: u64 = 0
+    loop {
+        if left == 0 {
+            if group == nselectors { fail corrupt() }
+            table = selectors[group].to_u64()
+            group += 1
+            left = GROUP_SYMBOLS
+        }
+        left -= 1
+        let sym = b.symbol(codes[table])?
+        if sym <= 1 {
+            // RUNA and RUNB are the digits of a run length in bijective base 2
+            run += run_bit << sym
+            run_bit = run_bit << 1
+            if run > max_len { fail corrupt() }
+            continue
+        }
+        if run > 0 {
+            if run > max_len - tt.len() { fail corrupt() }
+            let byte = mtf[0].to_u32()
+            counts[mtf[0].to_u64()] += run.to_u32()
+            for _ in 0..run { tt.push(byte) }
+            run = 0
+            run_bit = 1
+        }
+        if sym == end_of_block { break }
+        if tt.len() == max_len { fail corrupt() }
+        let i = sym - 1
+        let byte = mtf[i]
+        std.slice.copy_within(mut mtf, 1, 0, i)
+        mtf[0] = byte
+        counts[byte.to_u64()] += 1
+        tt.push(byte.to_u32())
+    }
+    let n = tt.len()
+    if origin >= n { fail corrupt() }
+    // Element i of the sorted first column is followed in the text by the element that `tt[i] >> 8`
+    // names.
+    let sum: u32 = 0
+    for i in 0..256 {
+        let c = counts[i]
+        counts[i] = sum
+        sum += c
+    }
+    for i in 0..n {
+        let byte = (tt[i] & 0xFF).to_u64()
+        let at = counts[byte].to_u64()
+        counts[byte] += 1
+        tt[at] = tt[at] | (i.to_u32() << 8)
+    }
+    (tt[origin] >> 8).to_u64()
+}
+
+/// Writes out the text of a block, undoing the initial run-length encoding: four equal bytes are
+/// followed by a count of further ones. Returns the block's CRC.
+priv fn emit_block(tt: [u32], first: u64, crc_table: [u32], mut out: Outlet) -> u32 fails { Stopped } {
+    let crc: u32 = 0xFFFF_FFFF
+    let at = first
+    let same: u64 = 0
+    let last: u8 = 0
+    let left = tt.len
+    while left > 0 {
+        let from = out.buf.len()
+        let batch = min(left, 4096)
+        for _ in 0..batch {
+            let e = tt[at]
+            at = (e >> 8).to_u64()
+            let c = e.to_u8()
+            if same == 4 {
+                for _ in 0..c { out.buf.push(last) }
+                same = 0
+                continue
+            }
+            same = if c == last { same + 1 } else { 1 }
+            last = c
+            out.buf.push(c)
+        }
+        left -= batch
+        crc = bz_crc(crc_table, crc, out.buf.view_range(from, out.buf.len()))
+        out.pass()?
+    }
+    ~crc
+}
